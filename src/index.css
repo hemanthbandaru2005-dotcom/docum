@@ -1,0 +1,276 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, sans-serif;
+    --font-sans: 'Inter', system-ui, -apple-system, sans-serif;
+    --font-academic: 'Times New Roman', Georgia, serif;
+    --font-mono: 'Courier New', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #f8fafc;
+    color: #0f172a;
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+/* Smooth page & reveal transitions */
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes viewSwitchIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes floatGentle {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+@keyframes pulseGlow {
+  0%, 100% {
+    opacity: 0.72;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.03);
+  }
+}
+
+.animate-fade-up {
+  animation: fadeSlideUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-view-in {
+  animation: viewSwitchIn 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-float-gentle {
+  animation: floatGentle 4.8s ease-in-out infinite;
+}
+
+.animate-pulse-glow {
+  animation: pulseGlow 4.5s ease-in-out infinite;
+}
+
+/* Scroll-triggered reveal helper */
+.scroll-reveal {
+  opacity: 0;
+  transform: translateY(20px);
+  transition: opacity 0.6s cubic-bezier(0.22, 1, 0.36, 1),
+              transform 0.6s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.scroll-reveal.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* Dark glossy CTA button with warm orange rim glow */
+.btn-open-dark {
+  background: linear-gradient(180deg, #1f1916 0%, #0d0b0a 100%);
+  color: #ffffff;
+  border: 1px solid rgba(249, 115, 22, 0.45);
+  box-shadow:
+    0 6px 18px -4px rgba(249, 115, 22, 0.42),
+    0 2px 6px rgba(0, 0, 0, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+              box-shadow 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+              border-color 0.22s ease;
+}
+
+.btn-open-dark:hover {
+  transform: translateY(-1.5px);
+  border-color: rgba(251, 146, 60, 0.85);
+  box-shadow:
+    0 10px 24px -4px rgba(249, 115, 22, 0.58),
+    0 4px 10px rgba(0, 0, 0, 0.4),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.btn-open-dark:active {
+  transform: translateY(0);
+}
+
+/* Academic A4 Paper Preview Styles (21 cm x 29.7 cm | 8.27 in x 11.69 in | 2480 x 3508 px @ 300 DPI) */
+@page {
+  size: 21cm 29.7cm;
+  margin: 1in 1in 1in 1.5in;
+}
+
+.a4-page {
+  font-family: var(--font-academic);
+  width: 21cm;
+  height: 29.7cm;
+  padding-top: 1in;
+  padding-bottom: 0.65in;
+  padding-right: 1in;
+  padding-left: 1.5in; /* 1.5 inch binding margin */
+  background: #ffffff;
+  color: #111827;
+  box-shadow: 0 8px 28px -6px rgba(15, 23, 42, 0.2), 0 1px 4px rgba(15, 23, 42, 0.08);
+  position: relative;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  overflow: hidden;
+}
+
+.a4-page h1,
+.a4-page h2,
+.a4-page h3,
+.a4-page h4,
+.a4-page p,
+.a4-page li,
+.a4-page td,
+.a4-page th,
+.a4-page span,
+.a4-page div {
+  font-family: var(--font-academic);
+}
+
+.a4-page pre,
+.a4-page code {
+  font-family: var(--font-mono);
+}
+
+.a4-sheet-body {
+  flex: 1 1 auto;
+  overflow: hidden;
+  outline: none;
+  cursor: text;
+}
+
+.a4-chapter-heading {
+  font-family: var(--font-academic);
+  font-size: 16pt;
+  font-weight: 700;
+  text-transform: uppercase;
+  text-align: center;
+  margin: 0 0 14pt 0;
+  letter-spacing: 0.02em;
+}
+
+.a4-section-heading {
+  font-family: var(--font-academic);
+  font-size: 14pt;
+  font-weight: 700;
+  text-align: left;
+  margin: 12pt 0 6pt 0;
+}
+
+.a4-subsection-heading {
+  font-family: var(--font-academic);
+  font-size: 12pt;
+  font-weight: 700;
+  text-align: left;
+  margin: 10pt 0 5pt 0;
+}
+
+.a4-body {
+  font-family: var(--font-academic);
+  font-size: 12pt;
+  font-weight: 400;
+  line-height: 1.5;
+  text-align: justify;
+  margin: 0 0 8pt 0;
+}
+
+.a4-code {
+  font-family: var(--font-mono);
+  font-size: 10pt;
+  line-height: 1.15;
+  text-align: left;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 4px;
+  padding: 8pt;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 8pt 0;
+}
+
+.a4-caption {
+  font-family: var(--font-academic);
+  font-size: 10.5pt;
+  text-align: center;
+  margin: 4pt 0 10pt 0;
+  color: #334155;
+}
+
+.word-figure-box {
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 4px;
+  background: #ffffff;
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+
+.word-figure-box:hover {
+  border-color: #cbd5e1;
+}
+
+.word-svg-wrap svg {
+  max-width: 100%;
+  max-height: 230px;
+  height: auto;
+  margin: 0 auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-up,
+  .animate-view-in,
+  .animate-float-gentle,
+  .animate-pulse-glow,
+  .scroll-reveal {
+    animation: none !important;
+    transition: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+}
+
+/* Custom thin scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.45);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(249, 115, 22, 0.55);
+}
