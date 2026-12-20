@@ -399,6 +399,27 @@ export function ReportPreview({
     }
   }, [report, chapterSheets, hydrateNonce, sheetSignature]);
 
+  // Update draggable state across paragraphs when Drag Mode toggles
+  useEffect(() => {
+    chapterSheets.forEach((s) => {
+      const sheetEl = sheetBodyRefs.current[s.id];
+      if (!sheetEl) return;
+      Array.from(sheetEl.children).forEach((child) => {
+        const role = child.getAttribute?.('data-role') || '';
+        const isMedia = ['diagram', 'screenshot', 'table', 'code'].includes(role);
+        if (isMedia) {
+          child.setAttribute('draggable', 'true');
+        } else if (dragMode) {
+          child.setAttribute('draggable', 'true');
+          child.style.cursor = 'grab';
+        } else {
+          child.removeAttribute('draggable');
+          child.style.cursor = '';
+        }
+      });
+    });
+  }, [dragMode, chapterSheets, hydrateNonce]);
+
   if (!report) return null;
 
   const getOrderedSheetBodyEls = () =>
@@ -828,27 +849,6 @@ export function ReportPreview({
       }
     }
   };
-
-  // Update draggable state across paragraphs when Drag Mode toggles
-  useEffect(() => {
-    chapterSheets.forEach((s) => {
-      const sheetEl = sheetBodyRefs.current[s.id];
-      if (!sheetEl) return;
-      Array.from(sheetEl.children).forEach((child) => {
-        const role = child.getAttribute?.('data-role') || '';
-        const isMedia = ['diagram', 'screenshot', 'table', 'code'].includes(role);
-        if (isMedia) {
-          child.setAttribute('draggable', 'true');
-        } else if (dragMode) {
-          child.setAttribute('draggable', 'true');
-          child.style.cursor = 'grab';
-        } else {
-          child.removeAttribute('draggable');
-          child.style.cursor = '';
-        }
-      });
-    });
-  }, [dragMode, chapterSheets, hydrateNonce]);
 
   const handleBlockDragStart = (e, sheetId) => {
     const sheetEl = sheetBodyRefs.current[sheetId];
