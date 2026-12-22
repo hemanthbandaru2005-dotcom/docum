@@ -365,31 +365,33 @@ export function DocumentStudio({
     setTimeout(() => setSavedNotice(false), 2500);
   };
 
-  const handleSaveCurrentPreview = async () => {
-    if (isPpt && deck) {
+  const handleSaveCurrentPreview = async (latestDoc) => {
+    if (isPpt && (latestDoc || deck)) {
+      const targetDeck = latestDoc || deck;
       await onSaveRecord({
         id: initialRecord?.id || `ppt_${Date.now()}`,
         kind: 'ppt',
-        title: deck.title,
+        title: targetDeck.title,
         techSummary: analysis?.techStack?.summaryList?.slice(0, 4).join(', ') || 'Presentation',
         sourceLabel,
         analysis,
         meta,
         screenshots,
-        deck,
+        deck: targetDeck,
         isUploadedFile: false,
       });
-    } else if (!isPpt && report) {
+    } else if (!isPpt && (latestDoc || report)) {
+      const targetReport = latestDoc || report;
       await onSaveRecord({
         id: initialRecord?.id || `rep_${Date.now()}`,
         kind: 'report',
-        title: `${report.title} — Project Report`,
+        title: `${targetReport.title} — Project Report`,
         techSummary: analysis?.techStack?.summaryList?.slice(0, 4).join(', ') || 'Academic Report',
         sourceLabel,
         analysis,
         meta,
         screenshots,
-        report,
+        report: targetReport,
         isUploadedFile: false,
       });
     }
@@ -452,8 +454,8 @@ export function DocumentStudio({
           <ReportPreview
             report={report}
             onUpdateReport={setReport}
-            onExportDocx={() => onExportDocx(report)}
-            onExportPdf={() => onExportPdf(report)}
+            onExportDocx={(latest) => onExportDocx(latest || report)}
+            onExportPdf={(latest) => onExportPdf(latest || report)}
             onSaveToActivity={handleSaveCurrentPreview}
             exportingKind={exportingKind}
             savedNotice={savedNotice}

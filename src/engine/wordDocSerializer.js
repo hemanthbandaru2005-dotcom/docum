@@ -1,3 +1,5 @@
+import { clampDiagramScale } from './diagramLayout.js';
+
 /**
  * Converts live MS-Word-style discrete A4 sheet bodies back into
  * structured chapter/block entries for 1:1 PDF and DOCX export.
@@ -30,6 +32,7 @@ export function extractChaptersFromSheetBodies(sheetBodyEls, baseReport) {
   let curSection = null;
   let curSub = null;
   let pendingBreak = false;
+  let pendingAutoBreak = false;
 
   const ensureChapter = (title = '1. PROJECT CONTENT') => {
     if (!curChapter) {
@@ -56,10 +59,18 @@ export function extractChaptersFromSheetBodies(sheetBodyEls, baseReport) {
 
   const pushBreakFlag = (targetObj, node = null) => {
     const wantsPull = node?.getAttribute?.('data-pull') === 'true';
+    const nodeAutoBreak = node?.getAttribute?.('data-auto-break') === 'true';
     if (pendingBreak && targetObj) {
       targetObj.pageBreakBefore = true;
       targetObj.pageFlow = 'next';
+      targetObj.autoBreak = false;
       pendingBreak = false;
+      pendingAutoBreak = false;
+    } else if ((pendingAutoBreak || nodeAutoBreak) && targetObj) {
+      targetObj.pageBreakBefore = false;
+      targetObj.pageFlow = 'auto';
+      targetObj.autoBreak = true;
+      pendingAutoBreak = false;
     } else if (wantsPull && targetObj) {
       targetObj.pageBreakBefore = false;
       targetObj.pageFlow = 'pull';
@@ -68,8 +79,13 @@ export function extractChaptersFromSheetBodies(sheetBodyEls, baseReport) {
 
   for (const sheetBodyEl of sheetBodyEls) {
     if (!sheetBodyEl) continue;
-    if (sheetBodyEl.getAttribute?.('data-explicit-break') === 'true') {
+    const isExplicit = sheetBodyEl.getAttribute?.('data-explicit-break') === 'true';
+    const isAuto = !isExplicit && sheetBodyEl.getAttribute?.('data-auto-break') === 'true';
+    if (isExplicit) {
       pendingBreak = true;
+      pendingAutoBreak = false;
+    } else if (isAuto) {
+      pendingAutoBreak = true;
     }
 
     const children = Array.from(sheetBodyEl.children || []);
@@ -85,12 +101,14 @@ export function extractChaptersFromSheetBodies(sheetBodyEls, baseReport) {
           number: numMatch ? Number(numMatch[1]) : chapters.length + 1,
           heading: text,
           pageFlow: wantsPull ? 'pull' : 'next',
+          hasDomLayout: true,
           sections: [],
         };
         chapters.push(curChapter);
         curSection = null;
         curSub = null;
         pendingBreak = false;
+        pendingAutoBreak = false;
         continue;
       }
 
@@ -130,19 +148,28 @@ export function extractChaptersFromSheetBodies(sheetBodyEls, baseReport) {
         const key = node.getAttribute('data-diagram-key');
         const baseDiag = diagramMap.get(key) || diagramMap.get(node.getAttribute('data-diagram-id'));
         if (baseDiag) {
-          const scale = parseFloat(node.getAttribute('data-scale') || '1') || 1;
+          const scale = clampDiagramScale(parseFloat(node.getAttribute('data-scale') || '1') || 1);
           const wantsPull = node.getAttribute?.('data-pull') === 'true';
           const wrap = node.getAttribute('data-wrap') || baseDiag.wrap || 'inline';
           const crop = node.getAttribute('data-crop') || baseDiag.crop || 'auto';
+          const natW = parseFloat(node.getAttribute('data-nat-w') || '') || baseDiag.width;
+          const natH = parseFloat(node.getAttribute('data-nat-h') || '') || baseDiag.height;
+          const capEl = node.querySelector('.a4-caption');
+          const rawTitle = capEl?.textContent?.replace(/^Fig\s+[\d.]+:\s*/i, '').trim() || '';
           const diagObj = {
             ...baseDiag,
+            title: rawTitle || baseDiag.title,
+            width: natW,
+            height: natH,
             scale,
             wrap,
             crop,
             pageBreakBefore: pendingBreak,
-            pageFlow: pendingBreak ? 'next' : wantsPull ? 'pull' : 'auto',
+            autoBreak: !pendingBreak && (pendingAutoBreak || node.getAttribute?.('data-auto-break') === 'true'),
+            pageFlow: pendingBreak ? 'next' : pendingAutoBreak ? 'auto' : wantsPull ? 'pull' : 'auto',
           };
           pendingBreak = false;
+          pendingAutoBreak = false;
           if (curSub) {
             curSub.diagram = diagObj;
           } else {
@@ -171,9 +198,11 @@ export function extractChaptersFromSheetBodies(sheetBodyEls, baseReport) {
             caption: capEl?.textContent?.trim() || baseTbl?.caption || '',
             headers,
             rows,
-            pageFlow: pendingBreak ? 'next' : wantsPull ? 'pull' : 'auto',
+            autoBreak: !pendingBreak && (pendingAutoBreak || node.getAttribute?.('data-auto-break') === 'true'),
+            pageFlow: pendingBreak ? 'next' : pendingAutoBreak ? 'auto' : wantsPull ? 'pull' : 'auto',
           };
           pendingBreak = false;
+          pendingAutoBreak = false;
         }
         continue;
       }
@@ -189,9 +218,11 @@ export function extractChaptersFromSheetBodies(sheetBodyEls, baseReport) {
         sec.codeBlocks.push({
           title: titleEl?.textContent?.trim() || baseCode?.title || 'Code Listing',
           code: preEl?.textContent || baseCode?.code || '',
-          pageFlow: pendingBreak ? 'next' : wantsPull ? 'pull' : 'auto',
+          autoBreak: !pendingBreak && (pendingAutoBreak || node.getAttribute?.('data-auto-break') === 'true'),
+          pageFlow: pendingBreak ? 'next' : pendingAutoBreak ? 'auto' : wantsPull ? 'pull' : 'auto',
         });
         pendingBreak = false;
+        pendingAutoBreak = false;
         continue;
       }
 
@@ -212,19 +243,33 @@ export function extractChaptersFromSheetBodies(sheetBodyEls, baseReport) {
             }
           : null;
         if (scPayload) {
-          const scale = parseFloat(node.getAttribute('data-scale') || '1') || 1;
+          const scale = clampDiagramScale(parseFloat(node.getAttribute('data-scale') || '1') || 1);
           const wrap = node.getAttribute('data-wrap') || scPayload.wrap || 'inline';
           const crop = node.getAttribute('data-crop') || scPayload.crop || 'auto';
+          const natW =
+            parseFloat(node.getAttribute('data-nat-w') || '') ||
+            imgEl?.naturalWidth ||
+            scPayload.width ||
+            640;
+          const natH =
+            parseFloat(node.getAttribute('data-nat-h') || '') ||
+            imgEl?.naturalHeight ||
+            scPayload.height ||
+            360;
           const sec = ensureSection();
           sec.screenshots = sec.screenshots || [];
           sec.screenshots.push({
             ...scPayload,
+            width: natW,
+            height: natH,
             scale,
             wrap,
             crop,
-            pageFlow: pendingBreak ? 'next' : wantsPull ? 'pull' : 'auto',
+            autoBreak: !pendingBreak && (pendingAutoBreak || node.getAttribute?.('data-auto-break') === 'true'),
+            pageFlow: pendingBreak ? 'next' : pendingAutoBreak ? 'auto' : wantsPull ? 'pull' : 'auto',
           });
           pendingBreak = false;
+          pendingAutoBreak = false;
         }
         continue;
       }
@@ -255,10 +300,9 @@ export function extractChaptersFromSheetBodies(sheetBodyEls, baseReport) {
       }
 
       const rawText = node.textContent || '';
-      const trimmed = rawText.replace(/\u00A0/g, ' ').trim();
+      const trimmed = rawText.replace(/\u200B/g, '').replace(/\u00A0/g, ' ').trim();
       const hasBr = Boolean(node.querySelector?.('br'));
       if (!trimmed && node.tagName !== 'P' && !hasBr) continue;
-      if (!trimmed && !hasBr && node.tagName === 'P') continue;
       const target = curSub || ensureSection();
       const idx = target.paragraphs.length;
 
@@ -266,6 +310,8 @@ export function extractChaptersFromSheetBodies(sheetBodyEls, baseReport) {
       const inlineLineHeight = parseFloat(node.style?.lineHeight || '1.5') || 1.5;
       const inlineAlign = node.style?.textAlign || 'justify';
       const wantsPull = node.getAttribute?.('data-pull') === 'true';
+      const nodeAutoBreak = pendingAutoBreak || node.getAttribute?.('data-auto-break') === 'true';
+      const isContinuation = node.getAttribute?.('data-continuation') === 'true';
 
       target.paragraphs.push(trimmed || ' ');
       target.paraStyles = target.paraStyles || {};
@@ -273,9 +319,17 @@ export function extractChaptersFromSheetBodies(sheetBodyEls, baseReport) {
         fontSize: inlineFontSize,
         lineSpacing: inlineLineHeight,
         align: inlineAlign,
-        ...(pendingBreak ? { pageFlow: 'next' } : wantsPull ? { pageFlow: 'pull' } : {}),
+        ...(isContinuation ? { isContinuation: true } : {}),
+        ...(pendingBreak
+          ? { pageFlow: 'next' }
+          : nodeAutoBreak
+          ? { autoBreak: true, pageFlow: 'auto' }
+          : wantsPull
+          ? { pageFlow: 'pull' }
+          : {}),
       };
       pendingBreak = false;
+      pendingAutoBreak = false;
     }
   }
 

@@ -5,10 +5,14 @@ import {
   Footer,
   ImageRun,
   NumberFormat,
+  OverlapType,
   Packer,
   PageNumber,
   Paragraph,
+  RelativeHorizontalPosition,
+  RelativeVerticalPosition,
   Table,
+  TableAnchorType,
   TableCell,
   TableRow,
   TextRun,
@@ -16,6 +20,7 @@ import {
   WidthType,
 } from 'docx';
 import { getCjitsLogoPngDataUrl } from '../assets/cjitsCrest.js';
+import { computeDiagramBox, prepareExportDiagramImage } from '../engine/diagramLayout.js';
 
 const A4_WIDTH = 11906;
 const A4_HEIGHT = 16838;
@@ -253,7 +258,8 @@ function makeBodyParagraph(text, style = {}) {
 function makeCaptionParagraph(text) {
   return new Paragraph({
     alignment: AlignmentType.CENTER,
-    spacing: { before: 80, after: 180 },
+    keepLines: true,
+    spacing: { before: 120, after: 180, line: 312 },
     children: [new TextRun({ text, italics: true, font: 'Times New Roman', size: 21 })],
   });
 }
@@ -330,17 +336,90 @@ function makeTable(tableSpec) {
   });
 }
 
-function makeImageBlock(dataUrl, width = 450, height = 270, caption = '', pageBreakBefore = false) {
+function makeWrappedFigureTable(imageRun, widthPt, caption, pageBreakBefore, wrap) {
+  const isLeft = wrap === 'left';
+  const widthDxa = Math.round(widthPt * 20);
+  const rows = [
+    new TableRow({
+      cantSplit: true,
+      children: [
+        new TableCell({
+          width: { size: widthDxa, type: WidthType.DXA },
+          children: [
+            new Paragraph({
+              alignment: AlignmentType.CENTER,
+              pageBreakBefore,
+              keepNext: Boolean(caption),
+              spacing: { before: 0, after: 60 },
+              children: [imageRun],
+            }),
+          ],
+        }),
+      ],
+    }),
+  ];
+  if (caption) {
+    rows.push(
+      new TableRow({
+        cantSplit: true,
+        children: [
+          new TableCell({
+            width: { size: widthDxa, type: WidthType.DXA },
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.CENTER,
+                keepLines: true,
+                spacing: { before: 80, after: 60, line: 312 },
+                children: [new TextRun({ text: caption, italics: true, font: 'Times New Roman', size: 21 })],
+              }),
+            ],
+          }),
+        ],
+      })
+    );
+  }
+  return new Table({
+    width: { size: widthDxa, type: WidthType.DXA },
+    borders: NO_BORDERS,
+    float: {
+      horizontalAnchor: TableAnchorType.MARGIN,
+      relativeHorizontalPosition: isLeft
+        ? RelativeHorizontalPosition.LEFT
+        : RelativeHorizontalPosition.RIGHT,
+      verticalAnchor: TableAnchorType.TEXT,
+      relativeVerticalPosition: RelativeVerticalPosition.TOP,
+      topFromText: 100, // 5 pt
+      bottomFromText: 100, // 5 pt
+      leftFromText: isLeft ? 0 : 240, // 12 pt gap on text side
+      rightFromText: isLeft ? 240 : 0, // 12 pt gap on text side
+      overlap: OverlapType.NEVER,
+    },
+    rows,
+  });
+}
+
+function makeImageBlock(dataUrl, width = 450, height = 270, caption = '', pageBreakBefore = false, wrap = 'inline', widthPt = 0) {
   if (!dataUrl) return [];
   try {
     const bytes = dataUrlToUint8Array(dataUrl);
+    const isPng = dataUrl.includes('image/png');
+    const isWrapped = wrap === 'left' || wrap === 'right';
+    const imageRun = new ImageRun({
+      data: bytes,
+      type: isPng ? 'png' : 'jpg',
+      transformation: { width, height },
+    });
+    if (isWrapped) {
+      const boxWPt = widthPt > 0 ? widthPt : width * 0.75;
+      return [makeWrappedFigureTable(imageRun, boxWPt, caption, pageBreakBefore, wrap)];
+    }
     return [
       new Paragraph({
         alignment: AlignmentType.CENTER,
         pageBreakBefore,
         keepNext: Boolean(caption),
-        spacing: { before: 140, after: 60 },
-        children: [new ImageRun({ data: bytes, transformation: { width, height } })],
+        spacing: { before: 140, after: 40 },
+        children: [imageRun],
       }),
       ...(caption ? [makeCaptionParagraph(caption)] : []),
     ];
@@ -349,18 +428,63 @@ function makeImageBlock(dataUrl, width = 450, height = 270, caption = '', pageBr
   }
 }
 
-function makeDiagramBlock(diagram) {
+async function makeDiagramBlock(diagram) {
   if (!diagram || !diagram.pngDataUrl) return [];
-  const maxW = 460 * (diagram.scale || 1);
-  const ratio = diagram.width > 0 ? Math.min(1, maxW / diagram.width) : 0.75 * (diagram.scale || 1);
-  const w = Math.round((diagram.width || 560) * ratio);
-  const h = Math.round((diagram.height || 300) * ratio);
+  const wrap = diagram.wrap || 'inline';
+  const crop = diagram.crop || 'auto';
+  const caption = `${diagram.figureNumber}: ${diagram.title}`;
+
+  // Never bake captions into image pixels: caption is always a real 10.5pt Word paragraph below the image
+  const box = computeDiagramBox(diagram, { wrap, crop });
+  const prepared = await prepareExportDiagramImage(diagram.pngDataUrl, {
+    crop,
+    captionText: '',
+    targetWidthPx: box.widthPx,
+  });
+
   return makeImageBlock(
-    diagram.pngDataUrl,
-    w,
-    h,
-    `${diagram.figureNumber}: ${diagram.title}`,
-    Boolean(diagram.pageFlow === 'next' || diagram.pageBreakBefore)
+    prepared.dataUrl || diagram.pngDataUrl,
+    box.widthPx,
+    box.heightPx,
+    caption,
+    Boolean(diagram.pageFlow === 'next' || diagram.pageBreakBefore),
+    wrap,
+    box.widthPt
+  );
+}
+
+async function makeScreenshotBlock(sc, scIdx) {
+  if (!sc || !sc.dataUrl) return [];
+  const wrap = sc.wrap || 'inline';
+  const crop = sc.crop || 'auto';
+  const caption = `Fig 8.1.${scIdx + 1}: ${sc.caption || sc.name || 'Output Screen'}`;
+
+  const box = computeDiagramBox(
+    {
+      scale: sc.scale || 1,
+      width: sc.width || 640,
+      height: sc.height || 360,
+      wrap,
+      crop,
+    },
+    { wrap, crop }
+  );
+
+  // Never bake captions into image pixels: caption is always a real 10.5pt Word paragraph below the image
+  const prepared = await prepareExportDiagramImage(sc.dataUrl, {
+    crop,
+    captionText: '',
+    targetWidthPx: box.widthPx,
+  });
+
+  return makeImageBlock(
+    prepared.dataUrl || sc.dataUrl,
+    box.widthPx,
+    box.heightPx,
+    caption,
+    sc.pageFlow === 'next',
+    wrap,
+    box.widthPt
   );
 }
 
@@ -760,17 +884,18 @@ export async function exportReportToDocx(report) {
   );
 
   // Chapters 1–10 + References
-  report.chapters.forEach((ch, chIdx) => {
+  for (let chIdx = 0; chIdx < report.chapters.length; chIdx++) {
+    const ch = report.chapters[chIdx];
     const startNewPage = chIdx === 0 || ch.pageFlow !== 'pull';
     children.push(makeChapterHeading(ch.heading, startNewPage));
-    (ch.sections || []).forEach((sec) => {
+    for (const sec of ch.sections || []) {
       const secFlow = sec.pageFlow || (sec.pageBreakBefore ? 'next' : 'auto');
       children.push(makeSectionHeading(sec.heading, secFlow));
       (sec.paragraphs || []).forEach((para, pIdx) =>
         children.push(makeBodyParagraph(para, sec.paraStyles?.[pIdx]))
       );
 
-      if (sec.diagram) children.push(...makeDiagramBlock(sec.diagram));
+      if (sec.diagram) children.push(...(await makeDiagramBlock(sec.diagram)));
       if (sec.table) {
         if (sec.table.caption) {
           children.push(
@@ -789,31 +914,22 @@ export async function exportReportToDocx(report) {
         sec.codeBlocks.forEach((cb) => children.push(...makeCodeBlock(cb.title, cb.code)));
       }
       if (sec.screenshots && sec.screenshots.length > 0) {
-        sec.screenshots.forEach((sc, sci) => {
-          const scScale = sc.scale || 1;
-          children.push(
-            ...makeImageBlock(
-              sc.dataUrl,
-              Math.round(440 * scScale),
-              Math.round(250 * scScale),
-              `Fig 8.1.${sci + 1}: ${sc.caption || sc.name || 'Output Screen'}`,
-              sc.pageFlow === 'next'
-            )
-          );
-        });
+        for (let sci = 0; sci < sec.screenshots.length; sci++) {
+          children.push(...(await makeScreenshotBlock(sec.screenshots[sci], sci)));
+        }
       }
       if (sec.subsections) {
-        sec.subsections.forEach((sub) => {
+        for (const sub of sec.subsections) {
           const subFlow = sub.pageFlow || (sub.pageBreakBefore ? 'next' : 'auto');
           children.push(makeSubSectionHeading(sub.heading, subFlow));
           (sub.paragraphs || []).forEach((para, pIdx) =>
             children.push(makeBodyParagraph(para, sub.paraStyles?.[pIdx]))
           );
-          if (sub.diagram) children.push(...makeDiagramBlock(sub.diagram));
-        });
+          if (sub.diagram) children.push(...(await makeDiagramBlock(sub.diagram)));
+        }
       }
-    });
-  });
+    }
+  }
 
   const doc = new Document({
     sections: [

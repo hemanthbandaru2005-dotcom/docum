@@ -11,6 +11,7 @@ import {
   Check,
   Columns2,
   Download,
+  Edit3,
   Eraser,
   Eye,
   FileDown,
@@ -32,6 +33,7 @@ import {
   Save,
   ScissorsLineDashed,
   Search,
+  Sparkles,
   Stamp,
   Strikethrough,
   Subscript,
@@ -48,7 +50,100 @@ import {
 import { CjitsCrestSvg } from './CjitsCrestSvg';
 import { extractChaptersFromSheetBodies } from '../engine/wordDocSerializer';
 import { paginateReportIntoA4Sheets } from '../engine/a4Paginator';
+import {
+  clampDiagramScale,
+  computeDiagramBox,
+  computeScaleForRemainingHeight,
+  MAX_DIAGRAM_SCALE,
+  MIN_DIAGRAM_SCALE,
+  PT_TO_PX,
+  WRAP_GAP_PT,
+} from '../engine/diagramLayout';
 import { exportReportToPdf } from '../exporters/exportPdf';
+
+function applySvgCropAttr(svgEl, crop) {
+  if (!svgEl) return;
+  if (crop && crop !== 'auto') {
+    svgEl.setAttribute('preserveAspectRatio', 'xMidYMid slice');
+  } else {
+    svgEl.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+  }
+}
+
+function isResizableFigureRole(role) {
+  return role === 'diagram' || role === 'screenshot';
+}
+
+function applyDiagramDomLayout(figEl, scale, wrap, crop) {
+  if (!figEl) return null;
+  const imgEl = figEl.querySelector('img');
+  const isDiag = figEl.getAttribute('data-role') === 'diagram';
+  const natW =
+    parseFloat(figEl.getAttribute('data-nat-w') || '') ||
+    (imgEl?.naturalWidth || 0) ||
+    (isDiag ? 560 : 640);
+  const natH =
+    parseFloat(figEl.getAttribute('data-nat-h') || '') ||
+    (imgEl?.naturalHeight || 0) ||
+    (isDiag ? 300 : 360);
+  const box = computeDiagramBox({ scale, width: natW, height: natH, wrap, crop });
+
+  figEl.setAttribute('data-nat-w', String(natW));
+  figEl.setAttribute('data-nat-h', String(natH));
+  figEl.setAttribute('data-scale', String(box.scale));
+  figEl.setAttribute('data-wrap', box.wrap);
+  figEl.setAttribute('data-crop', box.crop);
+
+  // Outer container holds media frame + separate fixed-size caption below (never overlaps or splits)
+  if (box.wrap === 'left') {
+    figEl.style.float = 'left';
+    figEl.style.margin = `4pt ${WRAP_GAP_PT}pt 8pt 0`;
+    figEl.style.width = `${box.widthPx}px`;
+  } else if (box.wrap === 'right') {
+    figEl.style.float = 'right';
+    figEl.style.margin = `4pt 0 8pt ${WRAP_GAP_PT}pt`;
+    figEl.style.width = `${box.widthPx}px`;
+  } else {
+    figEl.style.float = 'none';
+    figEl.style.margin = '8pt auto';
+    figEl.style.width = '100%';
+  }
+  figEl.style.maxWidth = '100%';
+  figEl.style.textAlign = 'center';
+  figEl.style.boxSizing = 'border-box';
+  figEl.style.display = 'flex';
+  figEl.style.flexDirection = 'column';
+  figEl.style.alignItems = 'center';
+
+  // Resize ONLY the image/diagram frame — caption stays outside at fixed 10.5pt font size
+  const mediaFrame = figEl.querySelector('.word-media-frame');
+  if (mediaFrame) {
+    mediaFrame.style.width = `${box.widthPx}px`;
+    mediaFrame.style.height = `${box.heightPx}px`;
+    mediaFrame.style.maxWidth = '100%';
+    mediaFrame.style.flexShrink = '0';
+  }
+
+  const svgWrap = figEl.querySelector('.word-svg-wrap');
+  if (svgWrap) {
+    svgWrap.style.width = '100%';
+    svgWrap.style.height = '100%';
+    svgWrap.style.maxWidth = '100%';
+    svgWrap.style.margin = '0 auto';
+    svgWrap.style.overflow = box.crop !== 'auto' ? 'hidden' : '';
+    svgWrap.classList.toggle('is-cropped', box.crop !== 'auto');
+    applySvgCropAttr(svgWrap.querySelector('svg'), box.crop);
+  }
+  if (imgEl) {
+    imgEl.style.width = '100%';
+    imgEl.style.height = '100%';
+    imgEl.style.maxWidth = '100%';
+    imgEl.style.maxHeight = 'none';
+    imgEl.style.objectFit = box.crop !== 'auto' ? 'cover' : 'contain';
+    imgEl.style.display = 'block';
+  }
+  return box;
+}
 
 function escapeHtml(str) {
   return String(str || '')
@@ -98,10 +193,11 @@ function buildSheetBlocksHtml(blocks) {
       const st = blk.style || {};
       const bodyHtml = !blk.text || !blk.text.trim() ? '<br />' : escapeHtml(blk.text);
       const fontFam = st.fontFamily || "'Times New Roman',Times,serif";
+      const pullAttr =
+        st.pageFlow === 'pull' || blk.pageFlow === 'pull' ? ' data-pull="true"' : '';
+      const contAttr = st.isContinuation ? ' data-continuation="true"' : '';
       parts.push(
-        `<p${
-          st.pageFlow === 'pull' || blk.pageFlow === 'pull' ? ' data-pull="true"' : ''
-        } style="font-family:${fontFam};font-size:${
+        `<p${pullAttr}${contAttr} style="font-family:${fontFam};font-size:${
           st.fontSize || 12
         }pt;line-height:${st.lineSpacing || 1.5};text-align:${
           st.align || 'justify'
@@ -112,34 +208,30 @@ function buildSheetBlocksHtml(blocks) {
 
     if (blk.type === 'diagram' && blk.diagram?.svg) {
       const diag = blk.diagram;
-      const scale = diag.scale || 1;
+      const natW = diag.width || 560;
+      const natH = diag.height || 300;
       const wrap = diag.wrap || 'inline';
       const crop = diag.crop || 'auto';
+      const box = computeDiagramBox({ scale: diag.scale || 1, width: natW, height: natH, wrap, crop });
       const key = blk.subId
         ? `${blk.chapterNum}:${blk.secId}:${blk.subId}`
         : `${blk.chapterNum}:${blk.secId}`;
       const wrapStyle =
         wrap === 'left'
-          ? `float:left;margin:4pt 14pt 8pt 0;width:${Math.min(54, Math.round(scale * 48))}%;text-align:center;`
+          ? `float:left;margin:4pt ${WRAP_GAP_PT}pt 8pt 0;width:${box.widthPx}px;max-width:100%;text-align:center;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;break-inside:avoid;page-break-inside:avoid;`
           : wrap === 'right'
-          ? `float:right;margin:4pt 0 8pt 14pt;width:${Math.min(54, Math.round(scale * 48))}%;text-align:center;`
-          : `margin:8pt auto;text-align:center;width:${Math.round(scale * 92)}%;`;
-      const cropStyle =
-        crop === '16/9'
-          ? 'aspect-ratio:16/9;overflow:hidden;'
-          : crop === '4/3'
-          ? 'aspect-ratio:4/3;overflow:hidden;'
-          : crop === '1/1'
-          ? 'aspect-ratio:1/1;overflow:hidden;'
-          : '';
+          ? `float:right;margin:4pt 0 8pt ${WRAP_GAP_PT}pt;width:${box.widthPx}px;max-width:100%;text-align:center;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;break-inside:avoid;page-break-inside:avoid;`
+          : `margin:8pt auto;text-align:center;width:100%;max-width:100%;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;break-inside:avoid;page-break-inside:avoid;`;
+      const isCropped = crop !== 'auto';
+      const svgMarkup = isCropped
+        ? diag.svg.replace(/preserveAspectRatio="[^"]*"/g, '').replace('<svg ', '<svg preserveAspectRatio="xMidYMid slice" ')
+        : diag.svg.replace(/preserveAspectRatio="[^"]*"/g, '').replace('<svg ', '<svg preserveAspectRatio="xMidYMid meet" ');
       parts.push(
         `<div data-role="diagram" data-diagram-id="${escapeHtml(
           diag.id
-        )}" data-diagram-key="${escapeHtml(key)}" data-scale="${scale}" data-wrap="${wrap}" data-crop="${crop}"${
+        )}" data-diagram-key="${escapeHtml(key)}" data-nat-w="${natW}" data-nat-h="${natH}" data-scale="${box.scale}" data-wrap="${wrap}" data-crop="${crop}"${
           blk.pageFlow === 'pull' ? ' data-pull="true"' : ''
-        } draggable="true" contenteditable="false" class="word-figure-box" style="${wrapStyle}cursor:grab;"><div class="word-svg-wrap" style="${cropStyle}">${
-          diag.svg
-        }</div><p class="a4-caption" style="font-family:'Times New Roman',Times,serif;margin-top:4pt;">${escapeHtml(
+        } draggable="true" contenteditable="false" class="word-figure-box" style="${wrapStyle}cursor:grab;"><div class="word-media-frame" style="width:${box.widthPx}px;height:${box.heightPx}px;max-width:100%;flex-shrink:0;overflow:hidden;margin:0 auto;line-height:0;"><div class="word-svg-wrap${isCropped ? ' is-cropped' : ''}" style="width:100%;height:100%;${isCropped ? 'overflow:hidden;' : ''}">${svgMarkup}</div></div><p class="a4-caption" style="font-family:'Times New Roman',Times,serif;font-size:10.5pt;line-height:1.3;text-align:center;margin:6pt auto 0 auto;max-width:100%;flex-shrink:0;">${escapeHtml(
           `${diag.figureNumber}: ${diag.title}`
         )}</p></div>`
       );
@@ -200,34 +292,27 @@ function buildSheetBlocksHtml(blocks) {
     if (blk.type === 'screenshot' && blk.screenshot) {
       const sc = blk.screenshot;
       const scIdx = blk.scIdx ?? 0;
-      const scale = sc.scale || 1;
+      const natW = sc.width || 640;
+      const natH = sc.height || 360;
       const wrap = sc.wrap || 'inline';
       const crop = sc.crop || 'auto';
+      const box = computeDiagramBox({ scale: sc.scale || 1, width: natW, height: natH, wrap, crop });
       const key = `${blk.chapterNum}:${blk.secId}:${scIdx}`;
       const wrapStyle =
         wrap === 'left'
-          ? `float:left;margin:4pt 14pt 8pt 0;width:${Math.min(52, Math.round(scale * 46))}%;text-align:center;`
+          ? `float:left;margin:4pt ${WRAP_GAP_PT}pt 8pt 0;width:${box.widthPx}px;max-width:100%;text-align:center;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;break-inside:avoid;page-break-inside:avoid;`
           : wrap === 'right'
-          ? `float:right;margin:4pt 0 8pt 14pt;width:${Math.min(52, Math.round(scale * 46))}%;text-align:center;`
-          : 'margin:8pt auto;text-align:center;';
-      const aspectCss =
-        crop === '16/9'
-          ? 'aspect-ratio:16/9;object-fit:cover;'
-          : crop === '4/3'
-          ? 'aspect-ratio:4/3;object-fit:cover;'
-          : crop === '1/1'
-          ? 'aspect-ratio:1/1;object-fit:cover;'
-          : '';
+          ? `float:right;margin:4pt 0 8pt ${WRAP_GAP_PT}pt;width:${box.widthPx}px;max-width:100%;text-align:center;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;break-inside:avoid;page-break-inside:avoid;`
+          : `margin:8pt auto;text-align:center;width:100%;max-width:100%;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;break-inside:avoid;page-break-inside:avoid;`;
+      const fitCss = crop !== 'auto' ? 'object-fit:cover;' : 'object-fit:contain;';
       parts.push(
         `<div data-role="screenshot" data-screenshot-key="${escapeHtml(
           key
-        )}" data-scale="${scale}" data-wrap="${wrap}" data-crop="${crop}"${
+        )}" data-nat-w="${natW}" data-nat-h="${natH}" data-scale="${box.scale}" data-wrap="${wrap}" data-crop="${crop}"${
           blk.pageFlow === 'pull' ? ' data-pull="true"' : ''
-        } draggable="true" contenteditable="false" class="word-figure-box" style="${wrapStyle}cursor:grab;"><img src="${
+        } draggable="true" contenteditable="false" class="word-figure-box" style="${wrapStyle}cursor:grab;"><div class="word-media-frame" style="width:${box.widthPx}px;height:${box.heightPx}px;max-width:100%;flex-shrink:0;overflow:hidden;margin:0 auto;line-height:0;"><img src="${
           sc.dataUrl
-        }" alt="${escapeHtml(sc.caption || sc.name)}" style="max-height:${Math.round(
-          210 * scale
-        )}px;max-width:100%;${aspectCss}margin:0 auto;border:1px solid #cbd5e1;border-radius:4px;" /><p class="a4-caption" style="font-family:'Times New Roman',Times,serif;margin-top:4pt;">Fig 8.1.${
+        }" alt="${escapeHtml(sc.caption || sc.name)}" style="width:100%;height:100%;max-width:100%;${fitCss}display:block;border:1px solid #cbd5e1;border-radius:4px;box-sizing:border-box;" /></div><p class="a4-caption" style="font-family:'Times New Roman',Times,serif;font-size:10.5pt;line-height:1.3;text-align:center;margin:6pt auto 0 auto;max-width:100%;flex-shrink:0;">Fig 8.1.${
           scIdx + 1
         }: ${escapeHtml(sc.caption || sc.name || 'Output Screen')}</p></div>`
       );
@@ -246,6 +331,7 @@ export function ReportPreview({
   savedNotice,
 }) {
   const [zoom, setZoom] = useState(0.9);
+  const [isEditMode, setIsEditMode] = useState(false);
   const [ribbonTab, setRibbonTab] = useState('home');
   const [fontSize, setFontSize] = useState(12);
   const [fontFamily, setFontFamily] = useState("'Times New Roman',Times,serif");
@@ -281,13 +367,22 @@ export function ReportPreview({
   const [findQuery, setFindQuery] = useState('');
   const [replaceQuery, setReplaceQuery] = useState('');
   const [replaceNotice, setReplaceNotice] = useState('');
+  const [cleanupNotice, setCleanupNotice] = useState('');
+  const [canUndoCleanup, setCanUndoCleanup] = useState(false);
+  const [fitNotice, setFitNotice] = useState(null); // { tone: 'ok' | 'warn', text: string }
   const [pdfModalOpen, setPdfModalOpen] = useState(false);
   const [pdfPreviewUrl, setPdfPreviewUrl] = useState('');
   const [pdfPreviewLoading, setPdfPreviewLoading] = useState(false);
   const [hydrateNonce, setHydrateNonce] = useState(0);
+  const [resizeOverlayRect, setResizeOverlayRect] = useState(null);
 
+  const deskRef = useRef(null);
+  const resizeDragRef = useRef(null);
+  const selectedDiagramKeyRef = useRef('');
+  const cleanupSnapshotRef = useRef(null);
   const sheetCardRefs = useRef({});
   const sheetBodyRefs = useRef({});
+  const frontPageRefs = useRef({});
   const activeSheetIdRef = useRef(null);
   const hydratedSigRef = useRef('');
   const pendingFocusRef = useRef(null);
@@ -338,7 +433,9 @@ export function ReportPreview({
       if (!el) continue;
       el.innerHTML = buildSheetBlocksHtml(sheet.blocks);
       const explicit = sheet.blocks?.[0]?.pageFlow === 'next';
+      const autoBrk = !explicit && Boolean(sheet.isAutoBreak || sheet.blocks?.[0]?.autoBreak);
       el.setAttribute('data-explicit-break', explicit ? 'true' : 'false');
+      el.setAttribute('data-auto-break', autoBrk ? 'true' : 'false');
     }
 
     const focusReq = pendingFocusRef.current;
@@ -376,21 +473,25 @@ export function ReportPreview({
         if (targetNode) {
           const parentSheet = targetNode.closest?.('.a4-sheet-body') || targetNode;
           parentSheet.focus?.({ preventScroll: true });
-          const sel = window.getSelection();
-          if (sel) {
-            const range = document.createRange();
-            try {
-              if (focusReq.atEnd) {
-                range.selectNodeContents(targetNode);
-                range.collapse(false);
-              } else {
-                range.setStart(targetNode, 0);
-                range.collapse(true);
+          if (typeof focusReq.charOffset === 'number') {
+            setCaretAtCharOffset(targetNode, focusReq.charOffset);
+          } else {
+            const sel = window.getSelection();
+            if (sel) {
+              const range = document.createRange();
+              try {
+                if (focusReq.atEnd) {
+                  range.selectNodeContents(targetNode);
+                  range.collapse(false);
+                } else {
+                  range.setStart(targetNode, 0);
+                  range.collapse(true);
+                }
+                sel.removeAllRanges();
+                sel.addRange(range);
+              } catch {
+                // ignore non-selectable target
               }
-              sel.removeAllRanges();
-              sel.addRange(range);
-            } catch {
-              // ignore non-selectable target
             }
           }
           targetNode.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
@@ -399,7 +500,7 @@ export function ReportPreview({
     }
   }, [report, chapterSheets, hydrateNonce, sheetSignature]);
 
-  // Update draggable state across paragraphs when Drag Mode toggles
+  // Toggle draggable state & caption contentEditable strictly with Edit mode
   useEffect(() => {
     chapterSheets.forEach((s) => {
       const sheetEl = sheetBodyRefs.current[s.id];
@@ -407,31 +508,293 @@ export function ReportPreview({
       Array.from(sheetEl.children).forEach((child) => {
         const role = child.getAttribute?.('data-role') || '';
         const isMedia = ['diagram', 'screenshot', 'table', 'code'].includes(role);
-        if (isMedia) {
+        if (isEditMode && (isMedia || dragMode)) {
           child.setAttribute('draggable', 'true');
-        } else if (dragMode) {
-          child.setAttribute('draggable', 'true');
-          child.style.cursor = 'grab';
+          child.style.cursor = isMedia ? 'grab' : 'grab';
         } else {
           child.removeAttribute('draggable');
           child.style.cursor = '';
         }
       });
+      sheetEl.querySelectorAll('.a4-caption').forEach((cap) => {
+        cap.setAttribute('contenteditable', isEditMode ? 'true' : 'false');
+        cap.style.cursor = isEditMode ? 'text' : 'default';
+      });
     });
-  }, [dragMode, chapterSheets, hydrateNonce]);
+  }, [dragMode, isEditMode, chapterSheets, hydrateNonce]);
+
+  // Keep corner drag-resize overlay synced with the currently selected diagram or image (outside contentEditable)
+  useEffect(() => {
+    const updateOverlay = () => {
+      const deskEl = deskRef.current;
+      let targetEl = selectedFigureEl;
+      const isResizable = isResizableFigureRole(selectedBlockKind);
+      if (
+        (!targetEl || !targetEl.isConnected) &&
+        isResizable &&
+        selectedDiagramKeyRef.current &&
+        deskEl
+      ) {
+        const keyAttr =
+          selectedBlockKind === 'diagram' ? 'data-diagram-key' : 'data-screenshot-key';
+        const rebound = deskEl.querySelector(
+          `[data-role="${selectedBlockKind}"][${keyAttr}="${CSS.escape(selectedDiagramKeyRef.current)}"]`
+        );
+        if (rebound) {
+          const ringEl = rebound.querySelector('.word-media-frame') || rebound;
+          ringEl.classList.add('ring-2', 'ring-[#F97316]');
+          targetEl = rebound;
+          setSelectedFigureEl(rebound);
+          setSelectedFigureScale(parseFloat(rebound.getAttribute('data-scale') || '1') || 1);
+          setSelectedFigureWrap(rebound.getAttribute('data-wrap') || 'inline');
+          setSelectedFigureCrop(rebound.getAttribute('data-crop') || 'auto');
+        }
+      }
+      if (!deskEl || !targetEl || !targetEl.isConnected || !isResizable) {
+        setResizeOverlayRect(null);
+        return;
+      }
+      // Measure ONLY the image/diagram frame so handles & border never include the caption below
+      const measureEl = targetEl.querySelector('.word-media-frame') || targetEl;
+      const deskRect = deskEl.getBoundingClientRect();
+      const figRect = measureEl.getBoundingClientRect();
+      setResizeOverlayRect({
+        left: figRect.left - deskRect.left + deskEl.scrollLeft,
+        top: figRect.top - deskRect.top + deskEl.scrollTop,
+        width: figRect.width,
+        height: figRect.height,
+      });
+    };
+
+    const rafId = requestAnimationFrame(updateOverlay);
+    const deskEl = deskRef.current;
+    window.addEventListener('resize', updateOverlay);
+    deskEl?.addEventListener('scroll', updateOverlay, { passive: true });
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', updateOverlay);
+      deskEl?.removeEventListener('scroll', updateOverlay);
+    };
+  }, [
+    selectedFigureEl,
+    selectedBlockKind,
+    selectedFigureScale,
+    selectedFigureWrap,
+    selectedFigureCrop,
+    zoom,
+    hydrateNonce,
+    orientation,
+    marginsPreset,
+  ]);
+
+  // Print only the live .a4-page sheets (including latest unsaved edits) via #print-root
+  useEffect(() => {
+    const cleanupPrintRoot = () => {
+      const existing = document.getElementById('print-root');
+      if (existing) existing.remove();
+    };
+
+    const handleBeforePrint = () => {
+      cleanupPrintRoot();
+      const deskEl = deskRef.current;
+      if (!deskEl) return;
+      const liveSheets = Array.from(deskEl.querySelectorAll('.a4-page'));
+      if (!liveSheets.length) return;
+
+      const printRoot = document.createElement('div');
+      printRoot.id = 'print-root';
+
+      liveSheets.forEach((sheet) => {
+        const clone = sheet.cloneNode(true);
+        clone.removeAttribute('id');
+        clone.removeAttribute('tabindex');
+        clone.style.transform = 'none';
+        clone.style.margin = '0';
+        clone.style.boxShadow = 'none';
+
+        clone.querySelectorAll('[contenteditable]').forEach((el) => {
+          el.removeAttribute('contenteditable');
+        });
+        clone.querySelectorAll('[draggable]').forEach((el) => {
+          el.removeAttribute('draggable');
+        });
+        clone.querySelectorAll('.ring-2, [class*="ring-"]').forEach((el) => {
+          el.classList.remove('ring-2', 'ring-[#F97316]');
+        });
+        clone.querySelectorAll('[style*="cursor"]').forEach((el) => {
+          el.style.cursor = 'default';
+        });
+        clone.querySelectorAll('[data-resize-handle="true"]').forEach((el) => {
+          el.remove();
+        });
+
+        printRoot.appendChild(clone);
+      });
+
+      document.body.appendChild(printRoot);
+    };
+
+    window.addEventListener('beforeprint', handleBeforePrint);
+    window.addEventListener('afterprint', cleanupPrintRoot);
+    return () => {
+      window.removeEventListener('beforeprint', handleBeforePrint);
+      window.removeEventListener('afterprint', cleanupPrintRoot);
+      cleanupPrintRoot();
+    };
+  }, []);
 
   if (!report) return null;
 
   const getOrderedSheetBodyEls = () =>
     chapterSheets.map((s) => sheetBodyRefs.current[s.id]).filter(Boolean);
 
+  const extractFrontPagesFromDom = (baseFrontPages) => {
+    if (!Array.isArray(baseFrontPages)) return baseFrontPages;
+    return baseFrontPages.map((fp) => {
+      const cardEl = frontPageRefs.current[fp.id];
+      if (!cardEl) return fp;
+
+      const updated = { ...fp };
+      const titleEl = cardEl.querySelector('[data-fp-title="true"]');
+      if (titleEl) {
+        const t = (titleEl.textContent || '').trim();
+        if (t) updated.title = t;
+      }
+
+      if (fp.data) {
+        const nextData = { ...fp.data };
+        cardEl.querySelectorAll('[data-fp-field]').forEach((el) => {
+          const key = el.getAttribute('data-fp-field');
+          if (key) nextData[key] = (el.textContent || '').trim();
+        });
+
+        if (Array.isArray(fp.data.members)) {
+          nextData.members = fp.data.members.map((m, mi) => {
+            const nameEl = cardEl.querySelector(`[data-fp-member-name="${mi}"]`);
+            const rollEl = cardEl.querySelector(`[data-fp-member-roll="${mi}"]`);
+            return {
+              ...m,
+              name: nameEl ? (nameEl.textContent || '').trim() : m.name,
+              roll: rollEl ? (rollEl.textContent || '').trim() : m.roll,
+            };
+          });
+        }
+
+        if (Array.isArray(fp.data.missions)) {
+          nextData.missions = fp.data.missions.map((m, i) => {
+            const el = cardEl.querySelector(`[data-fp-mission="${i}"]`);
+            return el ? (el.textContent || '').trim() : m;
+          });
+        }
+
+        if (Array.isArray(fp.data.visionBullets)) {
+          nextData.visionBullets = fp.data.visionBullets.map((b, i) => {
+            const el = cardEl.querySelector(`[data-fp-vision-bullet="${i}"]`);
+            return el ? (el.textContent || '').trim() : b;
+          });
+        }
+
+        if (Array.isArray(fp.data.missionBullets)) {
+          nextData.missionBullets = fp.data.missionBullets.map((b, i) => {
+            const el = cardEl.querySelector(`[data-fp-mission-bullet="${i}"]`);
+            return el ? (el.textContent || '').trim() : b;
+          });
+        }
+
+        if (Array.isArray(fp.data.peos)) {
+          nextData.peos = fp.data.peos.map((item, i) => {
+            const codeEl = cardEl.querySelector(`[data-fp-peo-code="${i}"]`);
+            const textEl = cardEl.querySelector(`[data-fp-peo-text="${i}"]`);
+            return {
+              code: codeEl ? (codeEl.textContent || '').trim() : item.code,
+              text: textEl ? (textEl.textContent || '').trim() : item.text,
+            };
+          });
+        }
+
+        if (Array.isArray(fp.data.psos)) {
+          nextData.psos = fp.data.psos.map((item, i) => {
+            const codeEl = cardEl.querySelector(`[data-fp-pso-code="${i}"]`);
+            const textEl = cardEl.querySelector(`[data-fp-pso-text="${i}"]`);
+            return {
+              code: codeEl ? (codeEl.textContent || '').trim() : item.code,
+              text: textEl ? (textEl.textContent || '').trim() : item.text,
+            };
+          });
+        }
+
+        if (Array.isArray(fp.data.pos)) {
+          nextData.pos = fp.data.pos.map((po, i) => {
+            const codeEl = cardEl.querySelector(`[data-fp-po-code="${i}"]`);
+            const textEl = cardEl.querySelector(`[data-fp-po-text="${i}"]`);
+            return {
+              code: codeEl ? (codeEl.textContent || '').trim() : po.code,
+              text: textEl ? (textEl.textContent || '').trim() : po.text,
+            };
+          });
+        }
+
+        updated.data = nextData;
+      }
+
+      if (Array.isArray(fp.paragraphs)) {
+        const paraEls = cardEl.querySelectorAll('[data-fp-para]');
+        if (paraEls.length > 0) {
+          updated.paragraphs = Array.from(paraEls).map((el) => (el.textContent || '').trim());
+        }
+      }
+
+      if (Array.isArray(fp.members)) {
+        updated.members = fp.members.map((m, mi) => {
+          const nameEl = cardEl.querySelector(`[data-fp-member-name="${mi}"]`);
+          const rollEl = cardEl.querySelector(`[data-fp-member-roll="${mi}"]`);
+          return {
+            ...m,
+            name: nameEl ? (nameEl.textContent || '').trim() : m.name,
+            roll: rollEl ? (rollEl.textContent || '').trim() : m.roll,
+          };
+        });
+      }
+
+      return updated;
+    });
+  };
+
   const buildSyncedReportFromDomList = (domList) => {
-    if (!domList?.length) return report;
+    const updatedFrontPages = extractFrontPagesFromDom(report.frontPages);
+    if (!domList?.length) return { ...report, frontPages: updatedFrontPages };
     const updatedChapters = extractChaptersFromSheetBodies(domList, report);
-    return { ...report, chapters: updatedChapters };
+    return { ...report, frontPages: updatedFrontPages, chapters: updatedChapters };
   };
 
   const buildSyncedReport = () => buildSyncedReportFromDomList(getOrderedSheetBodyEls());
+
+  const handleToggleEditMode = () => {
+    if (!isEditMode) {
+      setIsEditMode(true);
+      return;
+    }
+    // "Done": blur active field, flush all front-page + chapter + figure edits, and save immediately
+    if (document.activeElement && typeof document.activeElement.blur === 'function') {
+      document.activeElement.blur();
+    }
+    const synced = buildSyncedReport();
+    commitChaptersAndMaybeReflow(synced, false);
+    onSaveToActivity(synced);
+    if (selectedFigureEl) {
+      const prevRing = selectedFigureEl.querySelector('.word-media-frame') || selectedFigureEl;
+      prevRing.classList.remove('ring-2', 'ring-[#F97316]');
+    }
+    setSelectedFigureEl(null);
+    setSelectedBlockKind('');
+    selectedDiagramKeyRef.current = '';
+    setResizeOverlayRect(null);
+    setInsideTableEl(null);
+    setActiveCellEl(null);
+    setLinkModalOpen(false);
+    setDragMode(false);
+    setIsEditMode(false);
+  };
 
   const commitChaptersAndMaybeReflow = (synced, forceRehydrate = false) => {
     onUpdateReport(synced);
@@ -452,7 +815,7 @@ export function ReportPreview({
   const handleSave = () => {
     const synced = buildSyncedReport();
     commitChaptersAndMaybeReflow(synced, false);
-    onSaveToActivity();
+    onSaveToActivity(synced);
   };
 
   const handleDocx = () => {
@@ -642,46 +1005,540 @@ export function ReportPreview({
     commitChaptersAndMaybeReflow(synced, true);
   };
 
-  const overflowTailToNextSheet = (sheetEl, sheetIdx, orderedEls, cursorChildIdx = -1) => {
-    if (sheetEl.scrollHeight <= sheetEl.clientHeight + 4 || sheetEl.children.length <= 1) {
-      return false;
+  const isPlainParagraph = (node) =>
+    Boolean(
+      node &&
+        node.nodeType === 1 &&
+        node.tagName === 'P' &&
+        !node.getAttribute('data-role') &&
+        !node.querySelector?.('img, svg, table, pre') &&
+        !node.classList?.contains('a4-caption') &&
+        !node.hasAttribute?.('data-table-caption') &&
+        !node.hasAttribute?.('data-code-title')
+    );
+
+  const isBlankPlainParagraph = (node) =>
+    isPlainParagraph(node) &&
+    !node.querySelector?.('a') &&
+    !(node.textContent || '').replace(/[\u200B\u00A0\s]+/g, '');
+
+  const isSplittablePlainParagraph = (node) =>
+    isPlainParagraph(node) &&
+    !isBlankPlainParagraph(node) &&
+    !node.querySelector?.('a, b, strong, i, em, u, s, sub, sup, span, code, img, svg');
+
+  const isHardSheetStart = (sheetEl) => {
+    if (!sheetEl) return false;
+    if (sheetEl.getAttribute('data-explicit-break') === 'true') return true;
+    const first = sheetEl.firstElementChild;
+    if (first?.getAttribute?.('data-role') === 'chapter' && first.getAttribute('data-pull') !== 'true') {
+      return true;
     }
-    const totalBefore = sheetEl.children.length;
-    const virtualOverflow = document.createElement('div');
-    virtualOverflow.setAttribute('data-explicit-break', 'true');
+    return false;
+  };
 
-    while (sheetEl.scrollHeight > sheetEl.clientHeight + 4 && sheetEl.children.length > 1) {
-      const tail = sheetEl.lastElementChild;
-      virtualOverflow.insertBefore(tail, virtualOverflow.firstChild);
+  const getCharOffsetInElement = (rootEl, container, offset) => {
+    try {
+      const r = document.createRange();
+      r.setStart(rootEl, 0);
+      r.setEnd(container, offset);
+      return r.toString().replace(/\u200B/g, '').length;
+    } catch {
+      return 0;
+    }
+  };
+
+  const setCaretAtCharOffset = (rootEl, charOffset = 0) => {
+    const sel = window.getSelection();
+    if (!sel || !rootEl) return;
+    const range = document.createRange();
+    try {
+      const safeTarget = Math.max(0, charOffset);
+      if (safeTarget === 0 && (isBlankPlainParagraph(rootEl) || !(rootEl.textContent || '').length)) {
+        range.setStart(rootEl, 0);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        return;
+      }
+      const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT, null);
+      let remaining = safeTarget;
+      let node = walker.nextNode();
+      let lastTextNode = null;
+      while (node) {
+        lastTextNode = node;
+        const len = (node.nodeValue || '').length;
+        if (remaining <= len) {
+          range.setStart(node, remaining);
+          range.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(range);
+          return;
+        }
+        remaining -= len;
+        node = walker.nextNode();
+      }
+      if (lastTextNode) {
+        range.setStart(lastTextNode, (lastTextNode.nodeValue || '').length);
+        range.collapse(true);
+      } else {
+        range.selectNodeContents(rootEl);
+        range.collapse(false);
+      }
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch {
+      // ignore non-selectable node
+    }
+  };
+
+  const getLiveCursorInfo = (sheetEl) => {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || !sheetEl || !sheetEl.contains(sel.anchorNode)) {
+      return null;
+    }
+    const topChild = getTopLevelChildInSheet(sheetEl, sel.anchorNode);
+    if (!topChild) return null;
+    const childIdx = Array.from(sheetEl.children).indexOf(topChild);
+    if (childIdx === -1) return null;
+    return {
+      childIdx,
+      charOffset: getCharOffsetInElement(topChild, sel.anchorNode, sel.anchorOffset),
+    };
+  };
+
+  /**
+   * Real DOM-height MS Word reflow across all chapter sheets:
+   * - Pass 1 (forward overflow): moves trailing blocks (and splits long paragraphs
+   *   at word boundaries so nothing is ever cut off) onto the next sheet, creating
+   *   continuation sheets when needed and clearing sticky data-pull flags.
+   * - Pass 2 (backward underflow): pulls blocks and continuation words back up
+   *   whenever space opens up across non-manual, non-chapter boundaries, dropping
+   *   empty continuation sheets automatically.
+   */
+  const reflowLiveDom = (startSheetIdx, initialCursor = null) => {
+    const orderedEls = getOrderedSheetBodyEls();
+    if (!orderedEls.length) return false;
+
+    const liveList = [...orderedEls];
+    const refSheet = liveList[Math.min(Math.max(0, startSheetIdx), liveList.length - 1)] || liveList[0];
+    const refHeight = refSheet.clientHeight;
+    const refWidth = refSheet.clientWidth;
+    if (!refHeight || !refWidth) return false;
+
+    const cursor = initialCursor ? { ...initialCursor } : null;
+    const createdNodes = new Set();
+    let structureChanged = false;
+    let contentMoved = false;
+    let offscreenHost = null;
+
+    const getHost = () => {
+      if (!offscreenHost) {
+        offscreenHost = document.createElement('div');
+        offscreenHost.style.cssText = `position:fixed;left:-12000px;top:0;width:${refWidth}px;font-family:'Times New Roman',Georgia,serif;font-size:12pt;line-height:1.5;visibility:hidden;pointer-events:none;z-index:-1;`;
+        document.body.appendChild(offscreenHost);
+      }
+      return offscreenHost;
+    };
+
+    const createAutoSheetAfter = (idx) => {
+      const virtual = document.createElement('div');
+      virtual.className = 'a4-sheet-body';
+      virtual.setAttribute('data-explicit-break', 'false');
+      virtual.setAttribute('data-auto-break', 'true');
+      virtual.style.cssText = `width:${refWidth}px;height:${refHeight}px;overflow:hidden;box-sizing:border-box;`;
+      getHost().appendChild(virtual);
+      liveList.splice(idx + 1, 0, virtual);
+      createdNodes.add(virtual);
+      structureChanged = true;
+      return virtual;
+    };
+
+    const ensureDestinationSheet = (idx) => {
+      const existingNext = liveList[idx + 1];
+      if (existingNext && !isHardSheetStart(existingNext)) {
+        return existingNext;
+      }
+      return createAutoSheetAfter(idx);
+    };
+
+    const moveBlockToNextStart = (sheet, idx, blockEl, blockIdx) => {
+      blockEl.removeAttribute('data-pull');
+      const dest = ensureDestinationSheet(idx);
+      const destIdx = idx + 1;
+      const wasDestCursor = cursor && cursor.sheetIdx === destIdx;
+      const wasBlockCursor = cursor && cursor.sheetIdx === idx && cursor.childIdx === blockIdx;
+
+      dest.insertBefore(blockEl, dest.firstChild);
+      contentMoved = true;
+
+      if (wasBlockCursor) {
+        cursor.sheetIdx = destIdx;
+        cursor.childIdx = 0;
+      } else if (wasDestCursor) {
+        cursor.childIdx += 1;
+      }
+      return dest;
+    };
+
+    const splitOverflowingTail = (sheet, idx, tail, tailIdx) => {
+      // Plain text paragraph word-boundary binary search (zero clipping!)
+      if (!isSplittablePlainParagraph(tail)) {
+        // Fallback if a paragraph with inline tags is the SOLE block on a sheet
+        if (sheet.children.length === 1 && isPlainParagraph(tail) && !isBlankPlainParagraph(tail)) {
+          const fullText = (tail.textContent || '').replace(/\u00A0/g, ' ').trim();
+          if (fullText.split(/\s+/).length >= 2) {
+            tail.textContent = fullText;
+          } else {
+            return false;
+          }
+        } else {
+          return false;
+        }
+      }
+
+      const fullText = (tail.textContent || '').replace(/\u200B/g, '');
+      const words = fullText.split(/\s+/).filter(Boolean);
+      if (words.length < 2) return false;
+
+      let lo = 1;
+      let hi = words.length - 1;
+      let best = 0;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        tail.textContent = words.slice(0, mid).join(' ');
+        if (sheet.scrollHeight <= sheet.clientHeight + 1) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+
+      if (best === 0) {
+        tail.textContent = fullText;
+        return false;
+      }
+
+      const prefix = words.slice(0, best).join(' ');
+      const suffix = words.slice(best).join(' ');
+      tail.textContent = prefix;
+      tail.removeAttribute('data-pull');
+
+      const dest = ensureDestinationSheet(idx);
+      const destIdx = idx + 1;
+      const existingFirst = dest.firstElementChild;
+      const canMergeIntoCont =
+        existingFirst &&
+        isSplittablePlainParagraph(existingFirst) &&
+        existingFirst.getAttribute('data-continuation') === 'true';
+
+      const splitChar = prefix.length + 1;
+      const wasTailCursor = cursor && cursor.sheetIdx === idx && cursor.childIdx === tailIdx;
+
+      if (canMergeIntoCont) {
+        const existingText = (existingFirst.textContent || '').trimStart();
+        existingFirst.textContent = existingText ? `${suffix} ${existingText}` : suffix;
+        existingFirst.removeAttribute('data-pull');
+        if (cursor && cursor.sheetIdx === destIdx && cursor.childIdx === 0) {
+          cursor.charOffset += suffix.length + (existingText ? 1 : 0);
+        }
+      } else {
+        const contP = tail.cloneNode(false);
+        contP.removeAttribute('data-pull');
+        contP.removeAttribute('data-auto-break');
+        contP.setAttribute('data-continuation', 'true');
+        contP.textContent = suffix;
+        const wasDestCursor = cursor && cursor.sheetIdx === destIdx;
+        dest.insertBefore(contP, dest.firstChild);
+        if (wasDestCursor) cursor.childIdx += 1;
+      }
+
+      if (wasTailCursor && cursor.charOffset >= prefix.length) {
+        cursor.sheetIdx = destIdx;
+        cursor.childIdx = 0;
+        cursor.charOffset = Math.max(0, cursor.charOffset - splitChar);
+      }
+
+      contentMoved = true;
+      return true;
+    };
+
+    const tryPullContinuationWords = (sheet, idx, prevLast, nextFirst, nextIdx) => {
+      if (!isSplittablePlainParagraph(prevLast) || !isSplittablePlainParagraph(nextFirst)) {
+        return false;
+      }
+      if (nextFirst.getAttribute('data-continuation') !== 'true') return false;
+
+      const prevText = (prevLast.textContent || '').replace(/\u200B/g, '').trimEnd();
+      const nextText = (nextFirst.textContent || '').replace(/\u200B/g, '').trimStart();
+      const nextWords = nextText.split(/\s+/).filter(Boolean);
+      if (!nextWords.length) {
+        nextFirst.remove();
+        contentMoved = true;
+        return true;
+      }
+
+      const sep = prevText ? ' ' : '';
+      const baseCursorShift = prevText.length + sep.length;
+
+      // Fast path: try pulling all remaining words back
+      prevLast.textContent = prevText + sep + nextWords.join(' ');
+      if (sheet.scrollHeight <= sheet.clientHeight + 1) {
+        const wasNextCursor = cursor && cursor.sheetIdx === nextIdx;
+        if (wasNextCursor && cursor.childIdx === 0) {
+          cursor.sheetIdx = idx;
+          cursor.childIdx = sheet.children.length - 1;
+          cursor.charOffset += baseCursorShift;
+        } else if (wasNextCursor && cursor.childIdx > 0) {
+          cursor.childIdx -= 1;
+        }
+        nextFirst.remove();
+        contentMoved = true;
+        return true;
+      }
+
+      // Partial pull: binary search maximum words that fit
+      let lo = 1;
+      let hi = nextWords.length - 1;
+      let best = 0;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        prevLast.textContent = prevText + sep + nextWords.slice(0, mid).join(' ');
+        if (sheet.scrollHeight <= sheet.clientHeight + 1) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+
+      if (best === 0) {
+        prevLast.textContent = prevText;
+        return false;
+      }
+
+      const pulled = nextWords.slice(0, best).join(' ');
+      const remaining = nextWords.slice(best).join(' ');
+      prevLast.textContent = prevText + sep + pulled;
+      nextFirst.textContent = remaining;
+      contentMoved = true;
+
+      if (cursor && cursor.sheetIdx === nextIdx && cursor.childIdx === 0) {
+        if (cursor.charOffset <= pulled.length) {
+          cursor.sheetIdx = idx;
+          cursor.childIdx = sheet.children.length - 1;
+          cursor.charOffset += baseCursorShift;
+        } else {
+          cursor.charOffset = Math.max(0, cursor.charOffset - (pulled.length + 1));
+        }
+      }
+      return true;
+    };
+
+    const tryPullParagraphPrefix = (sheet, idx, nextFirst, nextIdx) => {
+      if (!isSplittablePlainParagraph(nextFirst)) return false;
+      const fullText = (nextFirst.textContent || '').replace(/\u200B/g, '').trim();
+      const words = fullText.split(/\s+/).filter(Boolean);
+      if (words.length < 4) return false;
+
+      const probe = nextFirst.cloneNode(false);
+      probe.removeAttribute('data-pull');
+      probe.removeAttribute('data-auto-break');
+      probe.removeAttribute('data-continuation');
+      sheet.appendChild(probe);
+
+      let lo = 1;
+      let hi = words.length - 1;
+      let best = 0;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        probe.textContent = words.slice(0, mid).join(' ');
+        if (sheet.scrollHeight <= sheet.clientHeight + 1) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+
+      if (best < 2) {
+        probe.remove();
+        return false;
+      }
+
+      const prefix = words.slice(0, best).join(' ');
+      const suffix = words.slice(best).join(' ');
+      probe.textContent = prefix;
+      nextFirst.textContent = suffix;
+      nextFirst.setAttribute('data-continuation', 'true');
+      nextFirst.removeAttribute('data-pull');
+      contentMoved = true;
+
+      if (cursor && cursor.sheetIdx === nextIdx && cursor.childIdx === 0) {
+        if (cursor.charOffset < prefix.length) {
+          cursor.sheetIdx = idx;
+          cursor.childIdx = sheet.children.length - 1;
+        } else {
+          cursor.charOffset = Math.max(0, cursor.charOffset - (prefix.length + 1));
+        }
+      }
+      return true;
+    };
+
+    try {
+      // Pass 1: Forward overflow cascade
+      for (let i = Math.max(0, startSheetIdx); i < liveList.length; i++) {
+        const sheet = liveList[i];
+        let guard = 0;
+        while (sheet.scrollHeight > sheet.clientHeight + 2 && guard < 120) {
+          guard += 1;
+          const tail = sheet.lastElementChild;
+          if (!tail) break;
+          const tailIdx = sheet.children.length - 1;
+
+          // Split long paragraphs when sole child OR when splitting avoids a huge hole at page bottom
+          if (tail && (sheet.children.length === 1 || isSplittablePlainParagraph(tail))) {
+            if (isPlainParagraph(tail) && !isBlankPlainParagraph(tail)) {
+              const didSplit = splitOverflowingTail(sheet, i, tail, tailIdx);
+              if (didSplit) {
+                if (sheet.scrollHeight <= sheet.clientHeight + 2) break;
+                continue;
+              }
+            }
+          }
+
+          if (sheet.children.length <= 1) break;
+          moveBlockToNextStart(sheet, i, tail, tailIdx);
+        }
+      }
+
+      // Pass 2: Backward underflow pull-up cascade
+      for (let i = Math.max(0, startSheetIdx - 1); i < liveList.length - 1; i++) {
+        const sheet = liveList[i];
+        let guard = 0;
+        while (i + 1 < liveList.length && guard < 120) {
+          guard += 1;
+          const dest = liveList[i + 1];
+          if (isHardSheetStart(dest)) break;
+          const nextFirst = dest.firstElementChild;
+          if (!nextFirst) {
+            liveList.splice(i + 1, 1);
+            if (cursor && cursor.sheetIdx > i + 1) cursor.sheetIdx -= 1;
+            structureChanged = true;
+            contentMoved = true;
+            continue;
+          }
+
+          // Case A: Merge continuation paragraph back up
+          if (nextFirst.getAttribute('data-continuation') === 'true' && sheet.lastElementChild) {
+            const pulled = tryPullContinuationWords(
+              sheet,
+              i,
+              sheet.lastElementChild,
+              nextFirst,
+              i + 1
+            );
+            if (dest.children.length === 0) {
+              liveList.splice(i + 1, 1);
+              if (cursor && cursor.sheetIdx > i + 1) cursor.sheetIdx -= 1;
+              structureChanged = true;
+            }
+            if (!pulled || nextFirst.isConnected) break;
+            continue;
+          }
+
+          // Case B: Pull entire block up if it fits
+          const wasDestCursor = cursor && cursor.sheetIdx === i + 1;
+          const wasFirstCursor = wasDestCursor && cursor.childIdx === 0;
+          sheet.appendChild(nextFirst);
+          if (sheet.scrollHeight <= sheet.clientHeight + 1) {
+            nextFirst.removeAttribute('data-pull');
+            nextFirst.removeAttribute('data-auto-break');
+            contentMoved = true;
+            if (wasFirstCursor) {
+              cursor.sheetIdx = i;
+              cursor.childIdx = sheet.children.length - 1;
+            } else if (wasDestCursor) {
+              cursor.childIdx -= 1;
+            }
+            if (dest.children.length === 0) {
+              liveList.splice(i + 1, 1);
+              if (cursor && cursor.sheetIdx > i + 1) cursor.sheetIdx -= 1;
+              structureChanged = true;
+            }
+            continue;
+          }
+
+          // Put block back and see if leading words of a long paragraph fit cleanly
+          dest.insertBefore(nextFirst, dest.firstChild);
+          if (isSplittablePlainParagraph(nextFirst)) {
+            tryPullParagraphPrefix(sheet, i, nextFirst, i + 1);
+          }
+          break;
+        }
+      }
+
+      // Normalize auto-break flags on non-hard continuation sheets
+      for (let i = 0; i < liveList.length; i++) {
+        const s = liveList[i];
+        const isHard = isHardSheetStart(s);
+        if (i === 0 || isHard) {
+          s.setAttribute('data-auto-break', 'false');
+        } else {
+          s.setAttribute('data-auto-break', 'true');
+        }
+      }
+    } finally {
+      if (offscreenHost) offscreenHost.remove();
     }
 
-    const stayCount = sheetEl.children.length;
-    if (virtualOverflow.children.length === 0) return false;
+    const synced = buildSyncedReportFromDomList(liveList);
 
-    if (cursorChildIdx >= 0) {
-      if (cursorChildIdx >= stayCount) {
+    if (structureChanged) {
+      if (cursor) {
         pendingFocusRef.current = {
-          sheetIdx: sheetIdx + 1,
-          childIdx: cursorChildIdx - stayCount,
-          atEnd: true,
+          sheetIdx: Math.min(Math.max(0, cursor.sheetIdx), liveList.length - 1),
+          childIdx: Math.max(0, cursor.childIdx),
+          charOffset: Math.max(0, cursor.charOffset || 0),
         };
-      } else if (cursorChildIdx < totalBefore) {
-        pendingFocusRef.current = {
-          sheetIdx,
-          childIdx: cursorChildIdx,
-          atEnd: true,
-        };
+      }
+      commitChaptersAndMaybeReflow(synced, true);
+      return true;
+    }
+
+    // Keep live DOM intact with zero flicker; sync React state & hydrated signature so estimates never pull content back
+    const nextSheets = paginateReportIntoA4Sheets(synced);
+    const nextChapterSig = nextSheets
+      .filter((s) => s.kind === 'chapter-body')
+      .map((s) => `${s.id}:${(s.blocks || []).length}`)
+      .join('|');
+    hydratedSigRef.current = `${synced.title}__${synced.generatedAt || 'init'}__${hydrateNonce}__${nextChapterSig}`;
+    onUpdateReport(synced);
+
+    if (cursor && contentMoved) {
+      const targetSheetEl = liveList[Math.min(Math.max(0, cursor.sheetIdx), liveList.length - 1)];
+      const targetChild =
+        targetSheetEl?.children?.[Math.min(Math.max(0, cursor.childIdx), Math.max(0, (targetSheetEl?.children?.length || 1) - 1))];
+      if (targetSheetEl && targetChild) {
+        const targetSheetObj = chapterSheets[cursor.sheetIdx];
+        if (targetSheetObj) activeSheetIdRef.current = targetSheetObj.id;
+        targetSheetEl.focus?.({ preventScroll: true });
+        setCaretAtCharOffset(targetChild, cursor.charOffset || 0);
+        targetChild.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
       }
     }
 
-    const nextList = [
-      ...orderedEls.slice(0, sheetIdx + 1),
-      virtualOverflow,
-      ...orderedEls.slice(sheetIdx + 1),
-    ];
-    const synced = buildSyncedReportFromDomList(nextList);
-    commitChaptersAndMaybeReflow(synced, true);
-    return true;
+    return contentMoved;
+  };
+
+  const overflowTailToNextSheet = (sheetEl, sheetIdx, orderedEls, cursorChildIdx = -1) => {
+    void orderedEls;
+    if (sheetEl.scrollHeight <= sheetEl.clientHeight + 2) {
+      return false;
+    }
+    const cursor = cursorChildIdx >= 0 ? { sheetIdx, childIdx: cursorChildIdx, charOffset: 0 } : null;
+    return reflowLiveDom(sheetIdx, cursor);
   };
 
   const handleSheetInput = (sheetId) => {
@@ -693,15 +1550,9 @@ export function ReportPreview({
       const sheetIdx = orderedEls.indexOf(sheetEl);
       if (sheetIdx === -1) return;
 
-      if (sheetEl.scrollHeight > sheetEl.clientHeight + 4 && sheetEl.children.length > 1) {
-        const sel = window.getSelection();
-        const topChild =
-          sel && sel.rangeCount > 0 && sheetEl.contains(sel.anchorNode)
-            ? getTopLevelChildInSheet(sheetEl, sel.anchorNode)
-            : null;
-        const cursorChildIdx = topChild ? Array.from(sheetEl.children).indexOf(topChild) : -1;
-        overflowTailToNextSheet(sheetEl, sheetIdx, orderedEls, cursorChildIdx);
-      }
+      const cur = getLiveCursorInfo(sheetEl);
+      const cursorState = cur ? { sheetIdx, ...cur } : null;
+      reflowLiveDom(sheetIdx, cursorState);
     });
   };
 
@@ -712,91 +1563,213 @@ export function ReportPreview({
       return;
     }
 
+    // Native Enter inside plain paragraphs / headings: split cleanly, strip data-pull, reflow immediately
+    if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const sel = window.getSelection();
+      const sheetEl = sheetBodyRefs.current[sheetId];
+      if (!sel || sel.rangeCount === 0 || !sheetEl) return;
+
+      const anchorEl = sel.anchorNode?.nodeType === 1 ? sel.anchorNode : sel.anchorNode?.parentElement;
+      if (anchorEl?.closest?.('pre, code, td, th, li, ul, ol, [data-role="diagram"], [data-role="screenshot"], [data-role="table"], [data-role="code"]')) {
+        return; // Let browser handle Enter inside code/table/list, then handleSheetInput reflows
+      }
+
+      const topChild = getTopLevelChildInSheet(sheetEl, sel.anchorNode);
+      if (!topChild) return;
+      const isHeading = ['H2', 'H3', 'H4'].includes(topChild.tagName);
+      if (!isPlainParagraph(topChild) && !isHeading) return;
+
+      const orderedEls = getOrderedSheetBodyEls();
+      const sheetIdx = orderedEls.indexOf(sheetEl);
+      if (sheetIdx === -1) return;
+
+      e.preventDefault();
+
+      const range = sel.getRangeAt(0);
+      if (!range.collapsed) {
+        range.deleteContents();
+      }
+
+      const children = Array.from(sheetEl.children);
+      const topIdx = children.indexOf(topChild);
+
+      // Compute caret position before modifying DOM
+      const beforeRange = document.createRange();
+      beforeRange.setStart(topChild, 0);
+      try {
+        beforeRange.setEnd(range.startContainer, range.startOffset);
+      } catch {
+        beforeRange.setEnd(topChild, 0);
+      }
+      const afterRange = document.createRange();
+      try {
+        afterRange.setStart(range.startContainer, range.startOffset);
+      } catch {
+        afterRange.setStart(topChild, topChild.childNodes.length);
+      }
+      afterRange.setEnd(topChild, topChild.childNodes.length);
+
+      const newP = document.createElement('p');
+      const inheritedFont = topChild.style?.fontFamily || "'Times New Roman',Times,serif";
+      newP.style.cssText = isHeading
+        ? `font-family:${inheritedFont};font-size:12pt;line-height:1.5;text-align:justify;margin:0 0 8pt 0;`
+        : topChild.style?.cssText ||
+          `font-family:${inheritedFont};font-size:12pt;line-height:1.5;text-align:justify;margin:0 0 8pt 0;`;
+      newP.removeAttribute('data-pull');
+      newP.removeAttribute('data-continuation');
+
+      const isAtVeryStart =
+        beforeRange.toString().replace(/[\u200B\u00A0]/g, '').length === 0 &&
+        !isBlankPlainParagraph(topChild);
+
+      if (isHeading && afterRange.toString().replace(/[\u200B\u00A0]/g, '').length > 0) {
+        const frag = afterRange.extractContents();
+        newP.appendChild(frag);
+        if (!(topChild.textContent || '').replace(/\u200B/g, '').trim()) {
+          topChild.innerHTML = '<br />';
+        }
+      } else if (isHeading) {
+        newP.innerHTML = '<br />';
+      } else if (isAtVeryStart) {
+        // Insert a blank line above the paragraph and keep cursor on the original paragraph (MS Word style)
+        const blankAbove = document.createElement('p');
+        blankAbove.style.cssText = newP.style.cssText;
+        blankAbove.innerHTML = '<br />';
+        topChild.removeAttribute('data-pull');
+        topChild.before(blankAbove);
+        setCaretAtCharOffset(topChild, 0);
+        reflowLiveDom(sheetIdx, { sheetIdx, childIdx: topIdx + 1, charOffset: 0 });
+        return;
+      } else {
+        topChild.removeAttribute('data-pull');
+        const frag = afterRange.extractContents();
+        newP.appendChild(frag);
+        if (!(newP.textContent || '').replace(/\u200B/g, '').trim() && !newP.querySelector('br, a, b, i, u')) {
+          newP.innerHTML = '<br />';
+        }
+        if (!(topChild.textContent || '').replace(/\u200B/g, '').trim() && !topChild.querySelector('br, a, b, i, u')) {
+          topChild.innerHTML = '<br />';
+        }
+      }
+
+      topChild.after(newP);
+      setCaretAtCharOffset(newP, 0);
+      reflowLiveDom(sheetIdx, { sheetIdx, childIdx: topIdx + 1, charOffset: 0 });
+      return;
+    }
+
     if (e.key === 'Backspace') {
       const sel = window.getSelection();
       const sheetEl = sheetBodyRefs.current[sheetId];
       if (!sel || !sel.isCollapsed || sel.rangeCount === 0 || !sheetEl) return;
 
+      const topChild = getTopLevelChildInSheet(sheetEl, sel.anchorNode);
+      if (!topChild) return;
+
+      // Only intercept Backspace when caret is at offset 0 of a plain paragraph
+      if (!isPlainParagraph(topChild)) return;
+      const offsetInTop = getCharOffsetInElement(topChild, sel.anchorNode, sel.anchorOffset);
+      if (offsetInTop !== 0) return;
+
       const orderedEls = getOrderedSheetBodyEls();
       const sheetIdx = orderedEls.indexOf(sheetEl);
-      if (sheetIdx <= 0) return;
+      if (sheetIdx === -1) return;
 
-      const startCheck = document.createRange();
-      startCheck.setStart(sheetEl, 0);
-      startCheck.setEnd(sel.anchorNode, sel.anchorOffset);
-      if (startCheck.toString().replace(/\u200B|\s/g, '') !== '') return;
+      const prevBlock = topChild.previousElementSibling;
 
-      e.preventDefault();
-      const prevEl = orderedEls[sheetIdx - 1];
-      const curFirst = sheetEl.firstElementChild;
+      // Case 1: Merge/delete with previous block on the SAME sheet (exact 1-line inverse of Enter!)
+      if (prevBlock && isPlainParagraph(prevBlock)) {
+        e.preventDefault();
+        const prevIdx = Array.from(sheetEl.children).indexOf(prevBlock);
+        let cursorState;
 
-      // Remove trailing blank spacer paragraph on previous sheet first (e.g., from prior Enter presses)
-      let removedPrevSpacer = false;
-      if (prevEl && prevEl.children.length > 1) {
-        const prevLast = prevEl.lastElementChild;
-        if (
-          prevLast &&
-          !prevLast.getAttribute('data-role') &&
-          (prevLast.tagName === 'P' || prevLast.tagName === 'DIV') &&
-          !prevLast.textContent?.trim()
-        ) {
+        if (isBlankPlainParagraph(prevBlock)) {
+          prevBlock.remove();
+          cursorState = { sheetIdx, childIdx: prevIdx, charOffset: 0 };
+        } else if (isBlankPlainParagraph(topChild)) {
+          const endOff = (prevBlock.textContent || '').replace(/\u200B/g, '').length;
+          topChild.remove();
+          cursorState = { sheetIdx, childIdx: prevIdx, charOffset: endOff };
+        } else {
+          const joinOff = (prevBlock.textContent || '').replace(/\u200B/g, '').length;
+          while (topChild.firstChild) {
+            prevBlock.appendChild(topChild.firstChild);
+          }
+          topChild.remove();
+          cursorState = { sheetIdx, childIdx: prevIdx, charOffset: joinOff };
+        }
+
+        setCaretAtCharOffset(sheetEl.children[cursorState.childIdx] || sheetEl, cursorState.charOffset);
+        reflowLiveDom(sheetIdx, cursorState);
+        return;
+      }
+
+      // Case 2: At start of FIRST block on a sheet (sheetIdx > 0)
+      if (!prevBlock && sheetIdx > 0) {
+        e.preventDefault();
+        const prevSheet = orderedEls[sheetIdx - 1];
+        const prevLast = prevSheet?.lastElementChild;
+        if (!prevSheet || !prevLast) return;
+
+        // Dissolve manual break on Backspace, and never stamp sticky data-pull
+        sheetEl.setAttribute('data-explicit-break', 'false');
+        topChild.removeAttribute('data-pull');
+
+        const prevLastIdx = prevSheet.children.length - 1;
+        let cursorState;
+
+        if (isBlankPlainParagraph(topChild)) {
+          const endOff = isBlankPlainParagraph(prevLast)
+            ? 0
+            : (prevLast.textContent || '').replace(/\u200B/g, '').length;
+          topChild.remove();
+          cursorState = { sheetIdx: sheetIdx - 1, childIdx: prevLastIdx, charOffset: endOff };
+        } else if (isBlankPlainParagraph(prevLast)) {
           prevLast.remove();
-          removedPrevSpacer = true;
+          cursorState = { sheetIdx: sheetIdx - 1, childIdx: Math.max(0, prevLastIdx), charOffset: 0 };
+          // Move topChild's reflow cleanly starting from prevSheet
+          prevSheet.appendChild(topChild);
+        } else if (isPlainParagraph(prevLast)) {
+          const joinOff = (prevLast.textContent || '').replace(/\u200B/g, '').length;
+          const prevText = (prevLast.textContent || '').replace(/\u200B/g, '');
+          const curText = (topChild.textContent || '').replace(/\u200B/g, '');
+          if (isSplittablePlainParagraph(prevLast) && isSplittablePlainParagraph(topChild)) {
+            const needsSpace =
+              prevText.length > 0 &&
+              curText.length > 0 &&
+              !/\s$/.test(prevText) &&
+              !/^\s/.test(curText) &&
+              topChild.getAttribute('data-continuation') === 'true';
+            prevLast.textContent = prevText + (needsSpace ? ' ' : '') + curText;
+            cursorState = {
+              sheetIdx: sheetIdx - 1,
+              childIdx: prevLastIdx,
+              charOffset: joinOff + (needsSpace ? 1 : 0),
+            };
+          } else {
+            while (topChild.firstChild) {
+              prevLast.appendChild(topChild.firstChild);
+            }
+            cursorState = { sheetIdx: sheetIdx - 1, childIdx: prevLastIdx, charOffset: joinOff };
+          }
+          topChild.remove();
+        } else {
+          // Previous block is heading/figure/table/code: just dissolve break and let reflow pull up
+          cursorState = { sheetIdx, childIdx: 0, charOffset: 0 };
+        }
+
+        const didReflow = reflowLiveDom(sheetIdx - 1, cursorState);
+        if (!didReflow) {
+          const targetEl = prevSheet.children[cursorState.childIdx] || prevSheet.lastElementChild || prevSheet;
+          prevSheet.focus?.({ preventScroll: true });
+          setCaretAtCharOffset(targetEl, cursorState.charOffset);
         }
       }
-
-      sheetEl.setAttribute('data-explicit-break', 'false');
-
-      const curTextPreview = curFirst?.textContent?.trim().slice(0, 32) || '';
-      const isEmptyTopLine =
-        curFirst &&
-        !curFirst.getAttribute('data-role') &&
-        (curFirst.tagName === 'P' || curFirst.tagName === 'DIV') &&
-        !curFirst.textContent?.trim();
-
-      if (isEmptyTopLine && sheetEl.children.length > 1) {
-        curFirst.remove();
-        pendingFocusRef.current = { sheetIdx, childIdx: 0, atStart: true };
-      } else if (curFirst) {
-        const prevLast = prevEl?.lastElementChild;
-        const alreadyPulled = curFirst.getAttribute('data-pull') === 'true';
-
-        if (!alreadyPulled) {
-          curFirst.setAttribute('data-pull', 'true');
-          pendingFocusRef.current = curTextPreview
-            ? { matchText: curTextPreview, sheetIdx: sheetIdx - 1, childIdx: 0 }
-            : { sheetIdx: sheetIdx - 1, childIdx: 0 };
-        } else if (
-          prevLast &&
-          prevLast.tagName === 'P' &&
-          curFirst.tagName === 'P' &&
-          !curFirst.getAttribute('data-role')
-        ) {
-          const joined = `${prevLast.textContent?.trimEnd() || ''} ${
-            curFirst.textContent?.trimStart() || ''
-          }`.trim();
-          prevLast.textContent = joined;
-          curFirst.remove();
-          pendingFocusRef.current = {
-            sheetIdx: sheetIdx - 1,
-            childIdx: Math.max(0, prevEl.children.length - 1),
-            atEnd: true,
-          };
-        } else if (!removedPrevSpacer) {
-          // Force pull flag again if previous page now has space after edits
-          curFirst.setAttribute('data-pull', 'true');
-          pendingFocusRef.current = curTextPreview
-            ? { matchText: curTextPreview, sheetIdx: sheetIdx - 1, childIdx: 0 }
-            : { sheetIdx: sheetIdx - 1, childIdx: 0 };
-        }
-      }
-
-      const synced = buildSyncedReportFromDomList(orderedEls);
-      commitChaptersAndMaybeReflow(synced, true);
     }
   };
 
   const handleSheetBlur = (sheetId) => {
+    if (!isEditMode) return;
     const sheetEl = sheetBodyRefs.current[sheetId];
     if (!sheetEl) return;
 
@@ -804,16 +1777,12 @@ export function ReportPreview({
     const sheetIdx = orderedEls.indexOf(sheetEl);
     if (sheetIdx === -1) return;
 
-    if (overflowTailToNextSheet(sheetEl, sheetIdx, orderedEls, -1)) {
-      return;
-    }
-
-    const synced = buildSyncedReportFromDomList(orderedEls);
-    commitChaptersAndMaybeReflow(synced, false);
+    reflowLiveDom(sheetIdx, null);
   };
 
   const handleSheetClick = (e, sheetId) => {
     activeSheetIdRef.current = sheetId;
+    if (!isEditMode) return;
     const sheetEl = sheetBodyRefs.current[sheetId];
     const figBox = e.target.closest?.(
       '[data-role="diagram"], [data-role="screenshot"], [data-role="table"], [data-role="code"]'
@@ -823,21 +1792,34 @@ export function ReportPreview({
     setInsideTableEl(tblBox && sheetEl?.contains(tblBox) ? tblBox : null);
     setActiveCellEl(cellBox && sheetEl?.contains(cellBox) ? cellBox : null);
 
-    if (figBox && sheetEl?.contains(figBox)) {
+    const clickedCaption = Boolean(e.target.closest?.('.a4-caption'));
+    if (figBox && sheetEl?.contains(figBox) && !clickedCaption) {
       if (selectedFigureEl && selectedFigureEl !== figBox) {
-        selectedFigureEl.classList.remove('ring-2', 'ring-[#F97316]');
+        const prevRing = selectedFigureEl.querySelector('.word-media-frame') || selectedFigureEl;
+        prevRing.classList.remove('ring-2', 'ring-[#F97316]');
       }
-      figBox.classList.add('ring-2', 'ring-[#F97316]');
+      const nextRing = figBox.querySelector('.word-media-frame') || figBox;
+      nextRing.classList.add('ring-2', 'ring-[#F97316]');
       setSelectedFigureEl(figBox);
-      setSelectedBlockKind(figBox.getAttribute('data-role') || 'diagram');
+      const role = figBox.getAttribute('data-role') || 'diagram';
+      setSelectedBlockKind(role);
+      selectedDiagramKeyRef.current =
+        role === 'diagram'
+          ? figBox.getAttribute('data-diagram-key') || ''
+          : role === 'screenshot'
+          ? figBox.getAttribute('data-screenshot-key') || ''
+          : '';
       setSelectedFigureScale(parseFloat(figBox.getAttribute('data-scale') || '1') || 1);
       setSelectedFigureWrap(figBox.getAttribute('data-wrap') || 'inline');
       setSelectedFigureCrop(figBox.getAttribute('data-crop') || 'auto');
     } else {
       if (selectedFigureEl) {
-        selectedFigureEl.classList.remove('ring-2', 'ring-[#F97316]');
+        const prevRing = selectedFigureEl.querySelector('.word-media-frame') || selectedFigureEl;
+        prevRing.classList.remove('ring-2', 'ring-[#F97316]');
         setSelectedFigureEl(null);
         setSelectedBlockKind('');
+        selectedDiagramKeyRef.current = '';
+        setResizeOverlayRect(null);
       }
       const pEl = getCursorParagraphEl();
       if (pEl) {
@@ -851,6 +1833,10 @@ export function ReportPreview({
   };
 
   const handleBlockDragStart = (e, sheetId) => {
+    if (!isEditMode || resizeDragRef.current) {
+      e.preventDefault();
+      return;
+    }
     const sheetEl = sheetBodyRefs.current[sheetId];
     if (!sheetEl) return;
     const topChild = getTopLevelChildInSheet(sheetEl, e.target);
@@ -926,22 +1912,11 @@ export function ReportPreview({
 
   const setFigureWrap = (wrap) => {
     if (!selectedFigureEl) return;
-    selectedFigureEl.setAttribute('data-wrap', wrap);
     setSelectedFigureWrap(wrap);
-    const scale = parseFloat(selectedFigureEl.getAttribute('data-scale') || '1') || 1;
-    const isDiag = selectedFigureEl.getAttribute('data-role') === 'diagram';
-    if (wrap === 'left') {
-      selectedFigureEl.style.float = 'left';
-      selectedFigureEl.style.margin = '4pt 14pt 8pt 0';
-      selectedFigureEl.style.width = `${Math.min(54, Math.round(scale * 48))}%`;
-    } else if (wrap === 'right') {
-      selectedFigureEl.style.float = 'right';
-      selectedFigureEl.style.margin = '4pt 0 8pt 14pt';
-      selectedFigureEl.style.width = `${Math.min(54, Math.round(scale * 48))}%`;
-    } else {
-      selectedFigureEl.style.float = 'none';
-      selectedFigureEl.style.margin = '8pt auto';
-      selectedFigureEl.style.width = isDiag ? `${Math.round(scale * 92)}%` : '';
+    const scale = clampDiagramScale(parseFloat(selectedFigureEl.getAttribute('data-scale') || '1') || 1);
+    const crop = selectedFigureEl.getAttribute('data-crop') || 'auto';
+    if (isResizableFigureRole(selectedFigureEl.getAttribute('data-role'))) {
+      applyDiagramDomLayout(selectedFigureEl, scale, wrap, crop);
     }
     const synced = buildSyncedReport();
     commitChaptersAndMaybeReflow(synced, false);
@@ -949,20 +1924,11 @@ export function ReportPreview({
 
   const setFigureCrop = (crop) => {
     if (!selectedFigureEl) return;
-    selectedFigureEl.setAttribute('data-crop', crop);
     setSelectedFigureCrop(crop);
-    const targetEl =
-      selectedFigureEl.querySelector('img') || selectedFigureEl.querySelector('.word-svg-wrap');
-    if (targetEl) {
-      if (crop === 'auto') {
-        targetEl.style.aspectRatio = '';
-        targetEl.style.objectFit = '';
-        targetEl.style.overflow = '';
-      } else {
-        targetEl.style.aspectRatio = crop;
-        targetEl.style.objectFit = 'cover';
-        targetEl.style.overflow = 'hidden';
-      }
+    const scale = clampDiagramScale(parseFloat(selectedFigureEl.getAttribute('data-scale') || '1') || 1);
+    const wrap = selectedFigureEl.getAttribute('data-wrap') || 'inline';
+    if (isResizableFigureRole(selectedFigureEl.getAttribute('data-role'))) {
+      applyDiagramDomLayout(selectedFigureEl, scale, wrap, crop);
     }
     const synced = buildSyncedReport();
     commitChaptersAndMaybeReflow(synced, false);
@@ -1163,25 +2129,190 @@ export function ReportPreview({
 
   const resizeSelectedFigure = (delta) => {
     if (!selectedFigureEl) return;
-    const next = Math.min(1.15, Math.max(0.45, Number((selectedFigureScale + delta).toFixed(2))));
-    selectedFigureEl.setAttribute('data-scale', String(next));
-    if (selectedFigureEl.getAttribute('data-role') === 'diagram') {
-      selectedFigureEl.style.width = `${Math.round(next * 92)}%`;
-    } else {
-      const img = selectedFigureEl.querySelector('img');
-      if (img) img.style.maxHeight = `${Math.round(210 * next)}px`;
+    const next = Math.min(
+      MAX_DIAGRAM_SCALE,
+      Math.max(MIN_DIAGRAM_SCALE, Number((selectedFigureScale + delta).toFixed(2)))
+    );
+    const wrap = selectedFigureEl.getAttribute('data-wrap') || 'inline';
+    const crop = selectedFigureEl.getAttribute('data-crop') || 'auto';
+    if (isResizableFigureRole(selectedFigureEl.getAttribute('data-role'))) {
+      applyDiagramDomLayout(selectedFigureEl, next, wrap, crop);
     }
     setSelectedFigureScale(next);
 
-    // Trigger live overflow check if enlarged past sheet margin
+    // Trigger live overflow check if enlarged past sheet margin, otherwise commit immediately
     const parentSheet = selectedFigureEl.closest?.('.a4-sheet-body');
     if (parentSheet) {
       const orderedEls = getOrderedSheetBodyEls();
       const sIdx = orderedEls.indexOf(parentSheet);
       if (sIdx !== -1 && parentSheet.scrollHeight > parentSheet.clientHeight + 4) {
         overflowTailToNextSheet(parentSheet, sIdx, orderedEls, -1);
+        return;
       }
     }
+    const synced = buildSyncedReport();
+    commitChaptersAndMaybeReflow(synced, false);
+  };
+
+  const fitSelectedDiagramToPage = () => {
+    if (!selectedFigureEl || selectedBlockKind !== 'diagram') return;
+    const sheetEl = selectedFigureEl.closest?.('.a4-sheet-body');
+    if (!sheetEl) return;
+
+    const orderedEls = getOrderedSheetBodyEls();
+    const sheetIdx = orderedEls.indexOf(sheetEl);
+    if (sheetIdx === -1) return;
+
+    const z = zoom || 1;
+    const natW = parseFloat(selectedFigureEl.getAttribute('data-nat-w') || '') || 560;
+    const natH = parseFloat(selectedFigureEl.getAttribute('data-nat-h') || '') || 300;
+    const wrap = selectedFigureEl.getAttribute('data-wrap') || 'inline';
+    const crop = selectedFigureEl.getAttribute('data-crop') || 'auto';
+    const capEl = selectedFigureEl.querySelector('.a4-caption');
+    const capHPt = (capEl ? capEl.getBoundingClientRect().height / z : 28) / PT_TO_PX;
+    const MIN_READABLE_HEIGHT_PT = 82.5; // ~110 px @ 96 DPI
+
+    const sheetRect = sheetEl.getBoundingClientRect();
+    const figRect = selectedFigureEl.getBoundingClientRect();
+
+    let targetPrevSheet = false;
+    let availableHeightPt = (sheetRect.bottom - figRect.top) / z / PT_TO_PX;
+
+    // If this diagram starts at the top of its page, check whether there is a gap at the bottom of the previous page
+    if (!selectedFigureEl.previousElementSibling && sheetIdx > 0) {
+      const prevSheetEl = orderedEls[sheetIdx - 1];
+      const prevLast = prevSheetEl?.lastElementChild;
+      if (prevSheetEl && prevLast) {
+        const prevSheetRect = prevSheetEl.getBoundingClientRect();
+        const prevLastRect = prevLast.getBoundingClientRect();
+        const prevGapPx = (prevSheetRect.bottom - prevLastRect.bottom) / z - 12;
+        if (prevGapPx > 90) {
+          targetPrevSheet = true;
+          availableHeightPt = prevGapPx / PT_TO_PX;
+        }
+      }
+    }
+
+    const fit = computeScaleForRemainingHeight(
+      { width: natW, height: natH, wrap, crop },
+      availableHeightPt,
+      capHPt + 12
+    );
+
+    if (!fit.fits || fit.scale < MIN_DIAGRAM_SCALE || fit.heightPt < MIN_READABLE_HEIGHT_PT) {
+      setFitNotice({
+        tone: 'warn',
+        text: targetPrevSheet
+          ? 'Diagram would be too small to read in the remaining space on the previous page — left unchanged.'
+          : 'Diagram would be too small to read in the remaining space on this page — left unchanged. Try moving it to the next page.',
+      });
+      setTimeout(() => setFitNotice(null), 5000);
+      return;
+    }
+
+    applyDiagramDomLayout(selectedFigureEl, fit.scale, wrap, crop);
+    setSelectedFigureScale(fit.scale);
+
+    if (targetPrevSheet) {
+      sheetEl.setAttribute('data-explicit-break', 'false');
+      selectedFigureEl.setAttribute('data-pull', 'true');
+      const synced = buildSyncedReportFromDomList(orderedEls);
+      setFitNotice({
+        tone: 'ok',
+        text: `Fitted diagram to previous page's remaining space (${Math.round(fit.scale * 100)}%).`,
+      });
+      setTimeout(() => setFitNotice(null), 4000);
+      commitChaptersAndMaybeReflow(synced, true);
+      return;
+    }
+
+    const synced = buildSyncedReport();
+    setFitNotice({
+      tone: 'ok',
+      text: `Fitted diagram to remaining space (${Math.round(fit.scale * 100)}%).`,
+    });
+    setTimeout(() => setFitNotice(null), 4000);
+    commitChaptersAndMaybeReflow(synced, false);
+  };
+
+  const startCornerResize = (e, corner) => {
+    if (!selectedFigureEl || !isResizableFigureRole(selectedBlockKind)) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const figEl = selectedFigureEl;
+    const measureEl = figEl.querySelector('.word-media-frame') || figEl;
+    const deskEl = deskRef.current;
+    const figRect = measureEl.getBoundingClientRect();
+    const startScale = clampDiagramScale(parseFloat(figEl.getAttribute('data-scale') || '1') || 1);
+    const wrap = figEl.getAttribute('data-wrap') || 'inline';
+    const crop = figEl.getAttribute('data-crop') || 'auto';
+    const wasDraggable = figEl.getAttribute('draggable');
+    figEl.setAttribute('draggable', 'false');
+
+    resizeDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      startScale,
+      startWidthUnscaled: Math.max(40, figRect.width / (zoom || 1)),
+      startHeightUnscaled: Math.max(40, figRect.height / (zoom || 1)),
+      corner,
+      wrap,
+      crop,
+    };
+
+    const onPointerMove = (moveEvent) => {
+      const drag = resizeDragRef.current;
+      if (!drag || !figEl.isConnected) return;
+      const dx = (moveEvent.clientX - drag.startX) / (zoom || 1);
+      const dy = (moveEvent.clientY - drag.startY) / (zoom || 1);
+      const signedDx = corner.includes('w') ? -dx : dx;
+      const signedDy = corner.includes('n') ? -dy : dy;
+      const ratioX = (drag.startWidthUnscaled + signedDx) / drag.startWidthUnscaled;
+      const ratioY = (drag.startHeightUnscaled + signedDy) / drag.startHeightUnscaled;
+      const dominantRatio = Math.abs(ratioX - 1) >= Math.abs(ratioY - 1) ? ratioX : ratioY;
+      const nextScale = clampDiagramScale(drag.startScale * dominantRatio);
+
+      applyDiagramDomLayout(figEl, nextScale, drag.wrap, drag.crop);
+      setSelectedFigureScale(nextScale);
+
+      if (deskEl) {
+        const dRect = deskEl.getBoundingClientRect();
+        const mRect = (figEl.querySelector('.word-media-frame') || figEl).getBoundingClientRect();
+        setResizeOverlayRect({
+          left: mRect.left - dRect.left + deskEl.scrollLeft,
+          top: mRect.top - dRect.top + deskEl.scrollTop,
+          width: mRect.width,
+          height: mRect.height,
+        });
+      }
+    };
+
+    const onPointerUp = () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+      if (wasDraggable !== null) figEl.setAttribute('draggable', wasDraggable);
+      else figEl.removeAttribute('draggable');
+      resizeDragRef.current = null;
+
+      if (!figEl.isConnected) return;
+      const parentSheet = figEl.closest?.('.a4-sheet-body');
+      if (parentSheet) {
+        const orderedEls = getOrderedSheetBodyEls();
+        const sIdx = orderedEls.indexOf(parentSheet);
+        if (sIdx !== -1 && parentSheet.scrollHeight > parentSheet.clientHeight + 4) {
+          overflowTailToNextSheet(parentSheet, sIdx, orderedEls, -1);
+          return;
+        }
+      }
+      const synced = buildSyncedReport();
+      commitChaptersAndMaybeReflow(synced, false);
+    };
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
   };
 
   const moveSelectedBlock = (dir) => {
@@ -1294,34 +2425,48 @@ export function ReportPreview({
     reader.onload = () => {
       const dataUrl = String(reader.result || '');
       if (!dataUrl) return;
-      const sheetEl = findActiveSheetEl();
-      if (!sheetEl) return;
-      const sel = window.getSelection();
-      const anchorChild =
-        sel && sel.rangeCount > 0 && sheetEl.contains(sel.anchorNode)
-          ? getTopLevelChildInSheet(sheetEl, sel.anchorNode)
-          : null;
-      const fig = document.createElement('div');
-      fig.setAttribute('data-role', 'screenshot');
-      fig.setAttribute('data-screenshot-key', `inserted-${Date.now()}`);
-      fig.setAttribute('data-scale', '0.9');
-      fig.setAttribute('contenteditable', 'false');
-      fig.className = 'word-figure-box';
-      fig.style.cssText = 'margin:8pt auto;text-align:center;cursor:pointer;';
-      const cleanName = file.name.replace(/\.[^.]+$/, '');
-      fig.innerHTML = `<img src="${dataUrl}" alt="${escapeHtml(
-        cleanName
-      )}" style="max-height:190px;max-width:100%;margin:0 auto;border:1px solid #cbd5e1;border-radius:4px;" /><p class="a4-caption" style="font-family:'Times New Roman',Times,serif;margin-top:4pt;">Fig: ${escapeHtml(
-        cleanName
-      )}</p>`;
-      if (anchorChild) anchorChild.after(fig);
-      else sheetEl.appendChild(fig);
+      const insertWithSize = (natW, natH) => {
+        const sheetEl = findActiveSheetEl();
+        if (!sheetEl) return;
+        const sel = window.getSelection();
+        const anchorChild =
+          sel && sel.rangeCount > 0 && sheetEl.contains(sel.anchorNode)
+            ? getTopLevelChildInSheet(sheetEl, sel.anchorNode)
+            : null;
+        const box = computeDiagramBox({ scale: 0.9, width: natW, height: natH, wrap: 'inline', crop: 'auto' });
+        const fig = document.createElement('div');
+        fig.setAttribute('data-role', 'screenshot');
+        fig.setAttribute('data-screenshot-key', `inserted-${Date.now()}`);
+        fig.setAttribute('data-nat-w', String(natW));
+        fig.setAttribute('data-nat-h', String(natH));
+        fig.setAttribute('data-scale', String(box.scale));
+        fig.setAttribute('data-wrap', 'inline');
+        fig.setAttribute('data-crop', 'auto');
+        fig.setAttribute('draggable', 'true');
+        fig.setAttribute('contenteditable', 'false');
+        fig.className = 'word-figure-box';
+        fig.style.cssText = `margin:8pt auto;text-align:center;width:100%;max-width:100%;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;break-inside:avoid;page-break-inside:avoid;cursor:grab;`;
+        const cleanName = file.name.replace(/\.[^.]+$/, '');
+        fig.innerHTML = `<div class="word-media-frame" style="width:${box.widthPx}px;height:${box.heightPx}px;max-width:100%;flex-shrink:0;overflow:hidden;margin:0 auto;line-height:0;"><img src="${dataUrl}" alt="${escapeHtml(
+          cleanName
+        )}" style="width:100%;height:100%;max-width:100%;object-fit:contain;display:block;border:1px solid #cbd5e1;border-radius:4px;box-sizing:border-box;" /></div><p class="a4-caption" contenteditable="${
+          isEditMode ? 'true' : 'false'
+        }" style="font-family:'Times New Roman',Times,serif;font-size:10.5pt;line-height:1.3;text-align:center;margin:6pt auto 0 auto;max-width:100%;flex-shrink:0;">Fig: ${escapeHtml(
+          cleanName
+        )}</p>`;
+        if (anchorChild) anchorChild.after(fig);
+        else sheetEl.appendChild(fig);
 
-      const orderedEls = getOrderedSheetBodyEls();
-      const sIdx = orderedEls.indexOf(sheetEl);
-      if (sIdx !== -1 && overflowTailToNextSheet(sheetEl, sIdx, orderedEls, -1)) return;
-      const synced = buildSyncedReportFromDomList(orderedEls);
-      commitChaptersAndMaybeReflow(synced, true);
+        const orderedEls = getOrderedSheetBodyEls();
+        const sIdx = orderedEls.indexOf(sheetEl);
+        if (sIdx !== -1 && overflowTailToNextSheet(sheetEl, sIdx, orderedEls, -1)) return;
+        const synced = buildSyncedReportFromDomList(orderedEls);
+        commitChaptersAndMaybeReflow(synced, true);
+      };
+      const probe = new Image();
+      probe.onload = () => insertWithSize(probe.naturalWidth || 640, probe.naturalHeight || 360);
+      probe.onerror = () => insertWithSize(640, 360);
+      probe.src = dataUrl;
     };
     reader.readAsDataURL(file);
   };
@@ -1382,6 +2527,143 @@ export function ReportPreview({
     });
   };
 
+  const handleRemoveExtraSpaces = () => {
+    const orderedEls = getOrderedSheetBodyEls();
+    if (!orderedEls.length) return;
+
+    // Capture exact pre-cleanup state (including any unsaved inline typing) for one-click Undo
+    const snapshot = JSON.parse(JSON.stringify(buildSyncedReport()));
+
+    let removedBlankLines = 0;
+    let collapsedSpaces = 0;
+
+    const isNormalParagraph = (node) => {
+      if (!node || node.nodeType !== 1 || node.tagName !== 'P') return false;
+      if (node.getAttribute('data-role')) return false;
+      if (node.hasAttribute('data-table-caption') || node.hasAttribute('data-code-title')) return false;
+      if (node.classList?.contains('a4-caption')) return false;
+      if (node.closest?.('[data-role="code"], [data-role="table"], [data-role="diagram"], [data-role="screenshot"]')) {
+        return false;
+      }
+      return true;
+    };
+
+    const isBlankParagraph = (pEl) => {
+      if (pEl.querySelector?.('img, svg, table, pre, a')) return false;
+      const cleaned = (pEl.textContent || '').replace(/[\u200B\u00A0\s]+/g, '');
+      return cleaned === '';
+    };
+
+    for (const sheetEl of orderedEls) {
+      const isExplicitBreakSheet = sheetEl.getAttribute('data-explicit-break') === 'true';
+      const children = Array.from(sheetEl.children);
+      let prevWasBlank = false;
+
+      for (let i = 0; i < children.length; i++) {
+        const node = children[i];
+        if (!isNormalParagraph(node)) {
+          prevWasBlank = false;
+          continue;
+        }
+
+        if (isBlankParagraph(node)) {
+          const isSoleChild = sheetEl.children.length <= 1;
+          const isIntentionalBreakTop = isExplicitBreakSheet && i === 0;
+          const hasNextPagePullFlag = node.getAttribute('data-pull') === 'true';
+          if (prevWasBlank && !isSoleChild && !isIntentionalBreakTop && !hasNextPagePullFlag) {
+            node.remove();
+            removedBlankLines += 1;
+          } else {
+            prevWasBlank = true;
+          }
+          continue;
+        }
+
+        prevWasBlank = false;
+
+        // Collapse repeated <br> tags inside a normal paragraph (2+ consecutive <br> -> 1)
+        const brs = Array.from(node.querySelectorAll('br'));
+        let runBr = 0;
+        for (const br of brs) {
+          const prev = br.previousSibling;
+          const isAdjacentBr =
+            prev &&
+            (prev.tagName === 'BR' ||
+              (prev.nodeType === 3 &&
+                !(prev.textContent || '').replace(/[\u200B\u00A0\s]+/g, '') &&
+                prev.previousSibling?.tagName === 'BR'));
+          if (isAdjacentBr) {
+            runBr += 1;
+            if (runBr >= 1) {
+              br.remove();
+              removedBlankLines += 1;
+            }
+          } else {
+            runBr = 0;
+          }
+        }
+
+        // Collapse repeated spaces/tabs/nbsp inside text nodes of this normal paragraph
+        const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, null);
+        const textNodes = [];
+        let tNode = walker.nextNode();
+        while (tNode) {
+          if (!tNode.parentElement?.closest?.('code, pre, table, svg')) {
+            textNodes.push(tNode);
+          }
+          tNode = walker.nextNode();
+        }
+        textNodes.forEach((tn, idx) => {
+          const orig = tn.nodeValue || '';
+          let next = orig.replace(/[ \t\u00A0]{2,}/g, (match) => {
+            collapsedSpaces += match.length - 1;
+            return ' ';
+          });
+          if (idx === 0) {
+            const trimmedStart = next.replace(/^[ \t\u00A0]+/, '');
+            if (trimmedStart.length < next.length) {
+              collapsedSpaces += next.length - trimmedStart.length;
+              next = trimmedStart;
+            }
+          }
+          if (idx === textNodes.length - 1) {
+            const trimmedEnd = next.replace(/[ \t\u00A0]+$/, '');
+            if (trimmedEnd.length < next.length) {
+              collapsedSpaces += next.length - trimmedEnd.length;
+              next = trimmedEnd;
+            }
+          }
+          if (next !== orig) tn.nodeValue = next;
+        });
+      }
+    }
+
+    if (removedBlankLines === 0 && collapsedSpaces === 0) {
+      setCleanupNotice('No extra spaces or repeated blank lines found.');
+      setTimeout(() => setCleanupNotice(''), 3000);
+      return;
+    }
+
+    cleanupSnapshotRef.current = snapshot;
+    setCanUndoCleanup(true);
+    setCleanupNotice(
+      `Cleaned ${removedBlankLines} blank line(s), ${collapsedSpaces} extra space(s).`
+    );
+
+    const synced = buildSyncedReportFromDomList(orderedEls);
+    commitChaptersAndMaybeReflow(synced, true);
+  };
+
+  const handleUndoRemoveSpaces = () => {
+    if (!cleanupSnapshotRef.current) return;
+    const prev = cleanupSnapshotRef.current;
+    cleanupSnapshotRef.current = null;
+    setCanUndoCleanup(false);
+    setCleanupNotice('Restored previous spacing.');
+    setTimeout(() => setCleanupNotice(''), 2500);
+    commitChaptersAndMaybeReflow(prev, true);
+  };
+
   const handleReplaceAll = () => {
     const q = findQuery;
     if (!q) return;
@@ -1428,9 +2710,30 @@ export function ReportPreview({
     <div className="flex items-center gap-4 mb-4">
       <CjitsCrestSvg className="w-16 h-16 shrink-0" />
       <div className="flex-1 text-center">
-        <p className="font-bold text-[11pt] leading-snug">{d.collegeName}</p>
-        <p className="text-[10pt]">{d.collegeAddress}</p>
-        <p className="text-[10pt]">{d.department}</p>
+        <p
+          data-fp-field="collegeName"
+          contentEditable={isEditMode}
+          suppressContentEditableWarning
+          className="font-bold text-[11pt] leading-snug"
+        >
+          {d.collegeName}
+        </p>
+        <p
+          data-fp-field="collegeAddress"
+          contentEditable={isEditMode}
+          suppressContentEditableWarning
+          className="text-[10pt]"
+        >
+          {d.collegeAddress}
+        </p>
+        <p
+          data-fp-field="department"
+          contentEditable={isEditMode}
+          suppressContentEditableWarning
+          className="text-[10pt]"
+        >
+          {d.department}
+        </p>
       </div>
     </div>
   );
@@ -1449,12 +2752,36 @@ export function ReportPreview({
                 {report.title} — A4 Sheet View ({sheets.length} Pages)
               </h3>
               <p className="text-[11.5px] text-slate-500">
-                A4 Sheet: 21 cm × 29.7 cm (8.27 × 11.69 in • 2480 × 3508 px @ 300 DPI) • {wordCount.toLocaleString()} words • Click text, diagrams, or images to edit &amp; move across pages
+                A4 Sheet: 21 cm × 29.7 cm (8.27 × 11.69 in • 2480 × 3508 px @ 300 DPI) • {wordCount.toLocaleString()} words •{' '}
+                {isEditMode
+                  ? 'Editing enabled — click any page, caption, table, or diagram; click Done to save'
+                  : 'Read-only preview — click Edit to modify any page'}
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleToggleEditMode}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                isEditMode
+                  ? 'bg-emerald-600 text-white shadow-sm hover:bg-emerald-700'
+                  : 'bg-[#0B0B0F] text-white shadow-sm hover:bg-[#EA580C]'
+              }`}
+            >
+              {isEditMode ? (
+                <>
+                  <Check className="w-3.5 h-3.5" />
+                  <span>Done</span>
+                </>
+              ) : (
+                <>
+                  <Edit3 className="w-3.5 h-3.5 text-[#FB923C]" />
+                  <span>Edit</span>
+                </>
+              )}
+            </button>
             <button
               type="button"
               onClick={handleOpenPdfModal}
@@ -1498,44 +2825,50 @@ export function ReportPreview({
 
         {/* MS Word Ribbon Tab Strip */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-100">
-          <div className="flex items-center gap-1 text-xs">
-            {[
-              { id: 'home', label: 'Home' },
-              { id: 'insert', label: 'Insert' },
-              { id: 'layout', label: 'Page Layout' },
-              { id: 'review', label: 'Find & Review' },
-            ].map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => {
-                  setRibbonTab(t.id);
-                  if (t.id === 'review') setFindOpen(true);
-                }}
-                className={`px-3 py-1 rounded-lg font-semibold transition cursor-pointer ${
-                  ribbonTab === t.id
-                    ? 'bg-orange-50 text-[#EA580C] border border-orange-200'
-                    : 'text-slate-600 hover:bg-slate-100'
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
+          {isEditMode ? (
+            <div className="flex items-center gap-1 text-xs">
+              {[
+                { id: 'home', label: 'Home' },
+                { id: 'insert', label: 'Insert' },
+                { id: 'layout', label: 'Page Layout' },
+                { id: 'review', label: 'Find & Review' },
+              ].map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => {
+                    setRibbonTab(t.id);
+                    if (t.id === 'review') setFindOpen(true);
+                  }}
+                  className={`px-3 py-1 rounded-lg font-semibold transition cursor-pointer ${
+                    ribbonTab === t.id
+                      ? 'bg-orange-50 text-[#EA580C] border border-orange-200'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
 
-            <button
-              type="button"
-              onClick={() => setDragMode((d) => !d)}
-              className={`ml-2 px-2.5 py-1 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 transition cursor-pointer ${
-                dragMode
-                  ? 'bg-slate-900 text-white border-slate-900'
-                  : 'bg-white text-slate-700 border-slate-200 hover:border-orange-300'
-              }`}
-              title="Enable dragging any paragraph or heading up/down across A4 pages"
-            >
-              <GripVertical className="w-3.5 h-3.5" />
-              <span>{dragMode ? 'Drag Paragraphs: ON' : 'Drag Paragraphs'}</span>
-            </button>
-          </div>
+              <button
+                type="button"
+                onClick={() => setDragMode((d) => !d)}
+                className={`ml-2 px-2.5 py-1 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 transition cursor-pointer ${
+                  dragMode
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-700 border-slate-200 hover:border-orange-300'
+                }`}
+                title="Enable dragging any paragraph or heading up/down across A4 pages"
+              >
+                <GripVertical className="w-3.5 h-3.5" />
+                <span>{dragMode ? 'Drag Paragraphs: ON' : 'Drag Paragraphs'}</span>
+              </button>
+            </div>
+          ) : (
+            <div className="text-xs text-slate-500 font-medium">
+              Read-only mode — click <strong className="text-slate-800">Edit</strong> to modify cover, certificate, front pages, text, tables, lists, or captions.
+            </div>
+          )}
 
           <div className="flex items-center gap-1.5">
             <button
@@ -1570,6 +2903,7 @@ export function ReportPreview({
         />
 
         {/* MS Word Active Tab Controls */}
+        {isEditMode && (
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
           <div className="flex flex-wrap items-center gap-1">
             {ribbonTab === 'home' && (
@@ -1843,6 +3177,35 @@ export function ReportPreview({
                 >
                   <IndentIncrease className="w-3.5 h-3.5" />
                 </button>
+
+                <span className="h-4 w-px bg-slate-200 mx-1" />
+
+                <button
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    handleRemoveExtraSpaces();
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-orange-50 hover:border-orange-300 hover:text-[#EA580C] font-semibold cursor-pointer"
+                  title="Remove repeated blank lines and repeated spaces in normal paragraphs"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-[#F97316]" />
+                  <span>Remove Extra Spaces</span>
+                </button>
+                {canUndoCleanup && (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      handleUndoRemoveSpaces();
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold cursor-pointer"
+                    title="Undo last Remove Extra Spaces action"
+                  >
+                    <Undo2 className="w-3 h-3" />
+                    <span>Undo</span>
+                  </button>
+                )}
               </>
             )}
 
@@ -2192,6 +3555,16 @@ export function ReportPreview({
                     >
                       <Maximize2 className="w-3.5 h-3.5" />
                     </button>
+                    {selectedBlockKind === 'diagram' && (
+                      <button
+                        type="button"
+                        onClick={fitSelectedDiagramToPage}
+                        className="ml-1 px-2 py-0.5 rounded bg-white border border-orange-300 text-[11px] font-semibold text-[#EA580C] hover:bg-orange-100 transition cursor-pointer"
+                        title="Resize this diagram to fit the remaining space on the page (or previous page gap)"
+                      >
+                        Fit to remaining space
+                      </button>
+                    )}
                   </>
                 )}
                 {(selectedBlockKind === 'screenshot' || selectedBlockKind === 'table') && (
@@ -2208,8 +3581,51 @@ export function ReportPreview({
             )}
           </div>
         </div>
+        )}
 
-        {/* Inline Hyperlink Quick Popover */}
+        {cleanupNotice && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
+            <span className="font-medium text-emerald-700">{cleanupNotice}</span>
+            <div className="flex items-center gap-2">
+              {canUndoCleanup && (
+                <button
+                  type="button"
+                  onClick={handleUndoRemoveSpaces}
+                  className="px-2 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-800 font-semibold hover:bg-amber-100 cursor-pointer"
+                >
+                  Undo
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setCleanupNotice('')}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                aria-label="Dismiss message"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {fitNotice && (
+          <div
+            className={`flex items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs ${
+              fitNotice.tone === 'warn' ? 'text-amber-700' : 'text-emerald-700'
+            }`}
+          >
+            <span className="font-medium">{fitNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setFitNotice(null)}
+              className="text-slate-400 hover:text-slate-700 cursor-pointer"
+              aria-label="Dismiss message"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {linkModalOpen && (
           <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 text-xs">
             <Link2 className="w-3.5 h-3.5 text-[#F97316]" />
@@ -2280,7 +3696,42 @@ export function ReportPreview({
         </aside>
 
         {/* Genuine Discrete 21 cm x 29.7 cm A4 Print Layout Sheets */}
-        <div className="xl:col-span-9 rounded-2xl bg-slate-300/70 border border-slate-300/80 p-5 sm:p-8 overflow-x-auto">
+        <div
+          ref={deskRef}
+          className={`xl:col-span-9 relative rounded-2xl bg-slate-300/70 border border-slate-300/80 p-5 sm:p-8 overflow-x-auto${
+            isEditMode ? ' is-edit-mode' : ''
+          }`}
+        >
+          {/* Corner drag-resize handles overlay (rendered outside contentEditable so never saved/exported) */}
+          {isEditMode && isResizableFigureRole(selectedBlockKind) && resizeOverlayRect && (
+            <div
+              className="pointer-events-none absolute z-30 border border-dashed border-[#F97316]"
+              style={{
+                left: `${resizeOverlayRect.left}px`,
+                top: `${resizeOverlayRect.top}px`,
+                width: `${resizeOverlayRect.width}px`,
+                height: `${resizeOverlayRect.height}px`,
+              }}
+              aria-hidden="true"
+            >
+              {[
+                { key: 'nw', cls: '-top-1.5 -left-1.5 cursor-nwse-resize' },
+                { key: 'ne', cls: '-top-1.5 -right-1.5 cursor-nesw-resize' },
+                { key: 'sw', cls: '-bottom-1.5 -left-1.5 cursor-nesw-resize' },
+                { key: 'se', cls: '-bottom-1.5 -right-1.5 cursor-nwse-resize' },
+              ].map((h) => (
+                <button
+                  key={h.key}
+                  type="button"
+                  tabIndex={-1}
+                  onPointerDown={(e) => startCornerResize(e, h.key)}
+                  title="Drag to resize diagram"
+                  className={`pointer-events-auto absolute w-3.5 h-3.5 rounded-[3px] bg-white border-2 border-[#EA580C] shadow-sm hover:bg-[#F97316] transition-colors ${h.cls}`}
+                />
+              ))}
+            </div>
+          )}
+
           <div
             className="flex flex-col items-center gap-7 origin-top"
             style={{ transform: `scale(${zoom})`, transformOrigin: 'top center' }}
@@ -2294,48 +3745,125 @@ export function ReportPreview({
                     key={sheet.id}
                     id={`a4-page-${sheet.pageNumber}`}
                     ref={(el) => {
-                      if (el) sheetCardRefs.current[sheet.id] = el;
-                      else delete sheetCardRefs.current[sheet.id];
+                      if (el) {
+                        sheetCardRefs.current[sheet.id] = el;
+                        frontPageRefs.current[fp.id] = el;
+                      } else {
+                        delete sheetCardRefs.current[sheet.id];
+                        delete frontPageRefs.current[fp.id];
+                      }
                     }}
                     className="a4-page rounded-sm"
                   >
                     <div>
                       {fp.kind === 'cjits-cover' && (
                         <div className="text-center space-y-2">
-                          <p className="text-[14pt] font-bold">{fp.data.reportKind}</p>
+                          <p
+                            data-fp-field="reportKind"
+                            contentEditable={isEditMode}
+                            suppressContentEditableWarning
+                            className="text-[14pt] font-bold"
+                          >
+                            {fp.data.reportKind}
+                          </p>
                           <p className="text-[13pt] font-bold">On</p>
-                          <p className="text-[14pt] font-bold px-3 leading-snug">
+                          <p
+                            data-fp-field="projectTitle"
+                            contentEditable={isEditMode}
+                            suppressContentEditableWarning
+                            className="text-[14pt] font-bold px-3 leading-snug"
+                          >
                             {fp.data.projectTitle}
                           </p>
                           <p className="text-[12pt] italic pt-1">
                             Submitted in partial fulfilment of the Requirements for the award of Degree of
                           </p>
-                          <p className="text-[13pt] font-bold">{fp.data.degree}</p>
+                          <p
+                            data-fp-field="degree"
+                            contentEditable={isEditMode}
+                            suppressContentEditableWarning
+                            className="text-[13pt] font-bold"
+                          >
+                            {fp.data.degree}
+                          </p>
                           <p className="text-[12pt] italic font-bold">In</p>
-                          <p className="text-[13pt] font-bold">{fp.data.department}</p>
+                          <p
+                            data-fp-field="department"
+                            contentEditable={isEditMode}
+                            suppressContentEditableWarning
+                            className="text-[13pt] font-bold"
+                          >
+                            {fp.data.department}
+                          </p>
                           <p className="text-[12pt] font-bold">By</p>
                           <div className="max-w-[400px] mx-auto pt-1 space-y-1 text-[11pt] font-bold">
                             {fp.data.members.map((m, mi) => (
                               <div key={mi} className="flex justify-between gap-4">
-                                <span className="text-left">{m.name}</span>
-                                <span>{m.roll}</span>
+                                <span
+                                  data-fp-member-name={mi}
+                                  contentEditable={isEditMode}
+                                  suppressContentEditableWarning
+                                  className="text-left"
+                                >
+                                  {m.name}
+                                </span>
+                                <span
+                                  data-fp-member-roll={mi}
+                                  contentEditable={isEditMode}
+                                  suppressContentEditableWarning
+                                >
+                                  {m.roll}
+                                </span>
                               </div>
                             ))}
                           </div>
                           <div className="pt-3 space-y-0.5">
                             <p className="text-[12pt] font-bold">Under the esteemed guidance</p>
                             <p className="text-[12pt] italic font-bold">Of</p>
-                            <p className="text-[12pt] font-bold">{fp.data.guideName}</p>
-                            <p className="text-[12pt] font-bold">{fp.data.guideDesignation}</p>
+                            <p
+                              data-fp-field="guideName"
+                              contentEditable={isEditMode}
+                              suppressContentEditableWarning
+                              className="text-[12pt] font-bold"
+                            >
+                              {fp.data.guideName}
+                            </p>
+                            <p
+                              data-fp-field="guideDesignation"
+                              contentEditable={isEditMode}
+                              suppressContentEditableWarning
+                              className="text-[12pt] font-bold"
+                            >
+                              {fp.data.guideDesignation}
+                            </p>
                           </div>
                           <div className="flex justify-center py-2">
                             <CjitsCrestSvg className="w-20 h-20" />
                           </div>
                           <div className="space-y-0.5 text-[10.5pt] font-bold">
-                            <p>{fp.data.collegeName}</p>
-                            <p className="text-[10pt]">{fp.data.collegeAddress}</p>
+                            <p
+                              data-fp-field="collegeName"
+                              contentEditable={isEditMode}
+                              suppressContentEditableWarning
+                            >
+                              {fp.data.collegeName}
+                            </p>
+                            <p
+                              data-fp-field="collegeAddress"
+                              contentEditable={isEditMode}
+                              suppressContentEditableWarning
+                              className="text-[10pt]"
+                            >
+                              {fp.data.collegeAddress}
+                            </p>
                             <p>Department of {fp.data.department}</p>
-                            <p>{fp.data.academicYear}</p>
+                            <p
+                              data-fp-field="academicYear"
+                              contentEditable={isEditMode}
+                              suppressContentEditableWarning
+                            >
+                              {fp.data.academicYear}
+                            </p>
                           </div>
                         </div>
                       )}
@@ -2343,31 +3871,105 @@ export function ReportPreview({
                       {fp.kind === 'cjits-certificate' && (
                         <div className="space-y-3">
                           <div className="text-center space-y-0.5">
-                            <p className="text-[11.5pt] font-bold">{fp.data.collegeName}</p>
-                            <p className="text-[10.5pt]">{fp.data.collegeAddress}</p>
-                            <p className="text-[10.5pt]">{fp.data.department}</p>
-                            <p className="text-[10.5pt]">{fp.data.academicYear}</p>
+                            <p
+                              data-fp-field="collegeName"
+                              contentEditable={isEditMode}
+                              suppressContentEditableWarning
+                              className="text-[11.5pt] font-bold"
+                            >
+                              {fp.data.collegeName}
+                            </p>
+                            <p
+                              data-fp-field="collegeAddress"
+                              contentEditable={isEditMode}
+                              suppressContentEditableWarning
+                              className="text-[10.5pt]"
+                            >
+                              {fp.data.collegeAddress}
+                            </p>
+                            <p
+                              data-fp-field="department"
+                              contentEditable={isEditMode}
+                              suppressContentEditableWarning
+                              className="text-[10.5pt]"
+                            >
+                              {fp.data.department}
+                            </p>
+                            <p
+                              data-fp-field="academicYear"
+                              contentEditable={isEditMode}
+                              suppressContentEditableWarning
+                              className="text-[10.5pt]"
+                            >
+                              {fp.data.academicYear}
+                            </p>
                             <div className="flex justify-center py-2">
                               <CjitsCrestSvg className="w-20 h-20" />
                             </div>
                           </div>
                           <h2 className="text-center text-[13pt] font-bold underline">CERTIFICATE</h2>
-                          <p className="a4-body">{fp.data.body}</p>
+                          <p
+                            data-fp-field="body"
+                            contentEditable={isEditMode}
+                            suppressContentEditableWarning
+                            className="a4-body"
+                          >
+                            {fp.data.body}
+                          </p>
                           <div className="pt-14 grid grid-cols-3 gap-2 text-[10pt]">
                             <div>
                               <p className="font-bold">Project Co-Guide</p>
-                              <p className="font-bold mt-1">{fp.data.coGuideName}</p>
-                              <p>{fp.data.coGuideDesignation}</p>
+                              <p
+                                data-fp-field="coGuideName"
+                                contentEditable={isEditMode}
+                                suppressContentEditableWarning
+                                className="font-bold mt-1"
+                              >
+                                {fp.data.coGuideName}
+                              </p>
+                              <p
+                                data-fp-field="coGuideDesignation"
+                                contentEditable={isEditMode}
+                                suppressContentEditableWarning
+                              >
+                                {fp.data.coGuideDesignation}
+                              </p>
                             </div>
                             <div className="text-center">
                               <p className="font-bold">Project Guide</p>
-                              <p className="font-bold mt-1">{fp.data.guideName}</p>
-                              <p>{fp.data.guideDesignation}</p>
+                              <p
+                                data-fp-field="guideName"
+                                contentEditable={isEditMode}
+                                suppressContentEditableWarning
+                                className="font-bold mt-1"
+                              >
+                                {fp.data.guideName}
+                              </p>
+                              <p
+                                data-fp-field="guideDesignation"
+                                contentEditable={isEditMode}
+                                suppressContentEditableWarning
+                              >
+                                {fp.data.guideDesignation}
+                              </p>
                             </div>
                             <div className="text-right">
                               <p className="font-bold">HOD-CSE</p>
-                              <p className="font-bold mt-1">{fp.data.hodName}</p>
-                              <p>{fp.data.hodDesignation}</p>
+                              <p
+                                data-fp-field="hodName"
+                                contentEditable={isEditMode}
+                                suppressContentEditableWarning
+                                className="font-bold mt-1"
+                              >
+                                {fp.data.hodName}
+                              </p>
+                              <p
+                                data-fp-field="hodDesignation"
+                                contentEditable={isEditMode}
+                                suppressContentEditableWarning
+                              >
+                                {fp.data.hodDesignation}
+                              </p>
                             </div>
                           </div>
                           <p className="text-center font-bold text-[11pt] pt-10">External Examiner</p>
@@ -2377,20 +3979,60 @@ export function ReportPreview({
                       {fp.kind === 'cjits-declaration' && (
                         <div className="space-y-3">
                           <div className="text-center space-y-0.5">
-                            <p className="text-[11.5pt] font-bold">{fp.data.collegeName}</p>
-                            <p className="text-[10.5pt]">{fp.data.collegeAddress}</p>
-                            <p className="text-[10.5pt]">{fp.data.department}</p>
+                            <p
+                              data-fp-field="collegeName"
+                              contentEditable={isEditMode}
+                              suppressContentEditableWarning
+                              className="text-[11.5pt] font-bold"
+                            >
+                              {fp.data.collegeName}
+                            </p>
+                            <p
+                              data-fp-field="collegeAddress"
+                              contentEditable={isEditMode}
+                              suppressContentEditableWarning
+                              className="text-[10.5pt]"
+                            >
+                              {fp.data.collegeAddress}
+                            </p>
+                            <p
+                              data-fp-field="department"
+                              contentEditable={isEditMode}
+                              suppressContentEditableWarning
+                              className="text-[10.5pt]"
+                            >
+                              {fp.data.department}
+                            </p>
                             <div className="flex justify-center py-2">
                               <CjitsCrestSvg className="w-20 h-20" />
                             </div>
                           </div>
                           <h2 className="text-center text-[13pt] font-bold underline">DECLARATION</h2>
-                          <p className="a4-body">{fp.data.body}</p>
+                          <p
+                            data-fp-field="body"
+                            contentEditable={isEditMode}
+                            suppressContentEditableWarning
+                            className="a4-body"
+                          >
+                            {fp.data.body}
+                          </p>
                           <div className="pt-12 ml-auto max-w-[360px] space-y-1.5 text-[11pt] font-bold">
                             {fp.data.members.map((m, mi) => (
                               <div key={mi} className="flex justify-between gap-4">
-                                <span>{m.name}</span>
-                                <span>{m.roll}</span>
+                                <span
+                                  data-fp-member-name={mi}
+                                  contentEditable={isEditMode}
+                                  suppressContentEditableWarning
+                                >
+                                  {m.name}
+                                </span>
+                                <span
+                                  data-fp-member-roll={mi}
+                                  contentEditable={isEditMode}
+                                  suppressContentEditableWarning
+                                >
+                                  {m.roll}
+                                </span>
                               </div>
                             ))}
                           </div>
@@ -2399,27 +4041,23 @@ export function ReportPreview({
 
                       {(fp.kind === 'cjits-acknowledgement' || fp.kind === 'abstract') && (
                         <div>
-                          <h2 className="a4-chapter-heading">{fp.title}</h2>
-                          <div
-                            contentEditable
+                          <h2
+                            data-fp-title="true"
+                            contentEditable={isEditMode}
                             suppressContentEditableWarning
-                            onBlur={(e) => {
-                              const paras = Array.from(e.currentTarget.querySelectorAll('p'))
-                                .map((el) => el.textContent?.trim() || '')
-                                .filter(Boolean);
-                              if (paras.length) {
-                                onUpdateReport({
-                                  ...report,
-                                  frontPages: report.frontPages.map((item) =>
-                                    item.id === fp.id ? { ...item, paragraphs: paras } : item
-                                  ),
-                                });
-                              }
-                            }}
-                            className="outline-none"
+                            className="a4-chapter-heading"
                           >
+                            {fp.title}
+                          </h2>
+                          <div className="outline-none">
                             {(fp.paragraphs || []).map((p, idx) => (
-                              <p key={idx} className="a4-body">
+                              <p
+                                key={idx}
+                                data-fp-para={idx}
+                                contentEditable={isEditMode}
+                                suppressContentEditableWarning
+                                className="a4-body"
+                              >
                                 {p}
                               </p>
                             ))}
@@ -2428,8 +4066,20 @@ export function ReportPreview({
                             <div className="pt-6 ml-auto max-w-[360px] space-y-1.5 text-[11pt] font-bold">
                               {fp.members.map((m, mi) => (
                                 <div key={mi} className="flex justify-between gap-4">
-                                  <span>{m.name}</span>
-                                  <span>{m.roll}</span>
+                                  <span
+                                    data-fp-member-name={mi}
+                                    contentEditable={isEditMode}
+                                    suppressContentEditableWarning
+                                  >
+                                    {m.name}
+                                  </span>
+                                  <span
+                                    data-fp-member-roll={mi}
+                                    contentEditable={isEditMode}
+                                    suppressContentEditableWarning
+                                  >
+                                    {m.roll}
+                                  </span>
                                 </div>
                               ))}
                             </div>
@@ -2444,11 +4094,31 @@ export function ReportPreview({
                             Vision and Mission of the Institute
                           </h2>
                           <p className="text-center font-bold text-[12pt] mb-1.5">Vision</p>
-                          <p className="a4-body">{fp.data.vision}</p>
+                          <p
+                            data-fp-field="vision"
+                            contentEditable={isEditMode}
+                            suppressContentEditableWarning
+                            className="a4-body"
+                          >
+                            {fp.data.vision}
+                          </p>
                           <p className="text-center font-bold text-[12pt] mt-3 mb-1.5">Mission</p>
-                          <p className="a4-body">{fp.data.missionIntro}</p>
+                          <p
+                            data-fp-field="missionIntro"
+                            contentEditable={isEditMode}
+                            suppressContentEditableWarning
+                            className="a4-body"
+                          >
+                            {fp.data.missionIntro}
+                          </p>
                           {fp.data.missions.map((m, i) => (
-                            <p key={i} className="a4-body pl-3">
+                            <p
+                              key={i}
+                              data-fp-mission={i}
+                              contentEditable={isEditMode}
+                              suppressContentEditableWarning
+                              className="a4-body pl-3"
+                            >
                               {m}
                             </p>
                           ))}
@@ -2464,13 +4134,27 @@ export function ReportPreview({
                           <p className="text-center font-bold text-[12pt] mb-1.5">Vision</p>
                           <ul className="list-disc pl-8 space-y-2 text-[12pt] leading-[1.5]">
                             {fp.data.visionBullets.map((b, i) => (
-                              <li key={i}>{b}</li>
+                              <li
+                                key={i}
+                                data-fp-vision-bullet={i}
+                                contentEditable={isEditMode}
+                                suppressContentEditableWarning
+                              >
+                                {b}
+                              </li>
                             ))}
                           </ul>
                           <p className="text-center font-bold text-[12pt] mt-4 mb-1.5">Mission</p>
                           <ul className="list-disc pl-8 space-y-2 text-[12pt] leading-[1.5]">
                             {fp.data.missionBullets.map((b, i) => (
-                              <li key={i}>{b}</li>
+                              <li
+                                key={i}
+                                data-fp-mission-bullet={i}
+                                contentEditable={isEditMode}
+                                suppressContentEditableWarning
+                              >
+                                {b}
+                              </li>
                             ))}
                           </ul>
                         </div>
@@ -2479,15 +4163,36 @@ export function ReportPreview({
                       {(fp.kind === 'cjits-peo' || fp.kind === 'cjits-pso') && (
                         <div>
                           {renderSideHeader(fp.data)}
-                          <h2 className="text-center font-bold text-[13pt] underline mb-6">
+                          <h2
+                            data-fp-title="true"
+                            contentEditable={isEditMode}
+                            suppressContentEditableWarning
+                            className="text-center font-bold text-[13pt] underline mb-6"
+                          >
                             {fp.title}
                           </h2>
                           <div className="space-y-5">
                             {(fp.kind === 'cjits-peo' ? fp.data.peos : fp.data.psos).map(
-                              (item) => (
+                              (item, i) => (
                                 <div key={item.code} className="flex gap-5 text-[12pt] leading-[1.5]">
-                                  <span className="font-bold shrink-0">{item.code}</span>
-                                  <p className="text-justify">{item.text}</p>
+                                  <span
+                                    data-fp-peo-code={fp.kind === 'cjits-peo' ? i : undefined}
+                                    data-fp-pso-code={fp.kind === 'cjits-pso' ? i : undefined}
+                                    contentEditable={isEditMode}
+                                    suppressContentEditableWarning
+                                    className="font-bold shrink-0"
+                                  >
+                                    {item.code}
+                                  </span>
+                                  <p
+                                    data-fp-peo-text={fp.kind === 'cjits-peo' ? i : undefined}
+                                    data-fp-pso-text={fp.kind === 'cjits-pso' ? i : undefined}
+                                    contentEditable={isEditMode}
+                                    suppressContentEditableWarning
+                                    className="text-justify"
+                                  >
+                                    {item.text}
+                                  </p>
                                 </div>
                               )
                             )}
@@ -2508,12 +4213,22 @@ export function ReportPreview({
                               </tr>
                             </thead>
                             <tbody>
-                              {fp.data.pos.map((po) => (
+                              {fp.data.pos.map((po, i) => (
                                 <tr key={po.code}>
-                                  <td className="border border-slate-700 text-center py-0.5 px-1.5">
+                                  <td
+                                    data-fp-po-code={i}
+                                    contentEditable={isEditMode}
+                                    suppressContentEditableWarning
+                                    className="border border-slate-700 text-center py-0.5 px-1.5"
+                                  >
                                     {po.code}
                                   </td>
-                                  <td className="border border-slate-700 py-0.5 px-1.5 text-justify">
+                                  <td
+                                    data-fp-po-text={i}
+                                    contentEditable={isEditMode}
+                                    suppressContentEditableWarning
+                                    className="border border-slate-700 py-0.5 px-1.5 text-justify"
+                                  >
                                     {po.text}
                                   </td>
                                 </tr>
@@ -2694,7 +4409,7 @@ export function ReportPreview({
                       if (el) sheetBodyRefs.current[sheet.id] = el;
                       else delete sheetBodyRefs.current[sheet.id];
                     }}
-                    contentEditable
+                    contentEditable={isEditMode}
                     suppressContentEditableWarning
                     onFocus={() => {
                       activeSheetIdRef.current = sheet.id;
@@ -2712,7 +4427,9 @@ export function ReportPreview({
                         ? { columnCount: columnsCount, columnGap: '20pt' }
                         : undefined
                     }
-                    className="a4-sheet-body overflow-hidden focus:outline-none relative z-10"
+                    className={`a4-sheet-body overflow-hidden focus:outline-none relative z-10${
+                      isEditMode ? '' : ' cursor-default'
+                    }`}
                   />
 
                   {/* Running Footer & Page Number */}

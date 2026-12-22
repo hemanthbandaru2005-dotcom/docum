@@ -1,3 +1,5 @@
+import { computeDiagramBox } from './diagramLayout.js';
+
 // Exact A4 dimensions: 21 cm x 29.7 cm (8.27 in x 11.69 in | 595.28 x 841.89 pt)
 // Margins: Left 1.5 in (108 pt), Top/Right/Bottom 1.0 in (72 pt)
 // Usable content area: 415.28 pt wide x 697.89 pt tall
@@ -46,12 +48,8 @@ function estimateTableH(table) {
 
 function estimateDiagramH(diagram) {
   if (!diagram) return 0;
-  const scale = diagram.scale || 1;
-  const naturalW = diagram.width || 560;
-  const naturalH = diagram.height || 300;
-  const fitRatio = Math.min((CONTENT_W_PT - 10) / naturalW, (240 * scale) / naturalH, 1);
-  const renderedH = Math.min(250 * scale, naturalH * fitRatio);
-  return renderedH + 38;
+  const box = computeDiagramBox(diagram);
+  return box.heightPt + 38;
 }
 
 function estimateCodeH(codeBlock) {
@@ -113,13 +111,14 @@ export function paginateReportIntoA4Sheets(report) {
   let currentSheet = null;
   let usedH = 0;
 
-  const pushNewChapterSheet = (title) => {
+  const pushNewChapterSheet = (title, isAutoBreak = false) => {
     currentSheet = {
       id: `sheet-ch-${sheets.length + 1}`,
       kind: 'chapter-body',
       blocks: [],
       pageNumber: sheets.length + 1,
       title,
+      isAutoBreak,
     };
     sheets.push(currentSheet);
     usedH = 0;
@@ -135,10 +134,11 @@ export function paginateReportIntoA4Sheets(report) {
 
   for (const ch of report.chapters || []) {
     const chFlow = ch.pageFlow || 'next';
+    const useDomBreaks = Boolean(ch.hasDomLayout);
     const firstSec = ch.sections?.[0];
     const minNeededForPull = firstSec ? 44 + 24 + 22 : 50;
-    if (!currentSheet || chFlow !== 'pull' || usedH + minNeededForPull > PULL_BACK_MAX_H_PT) {
-      pushNewChapterSheet(ch.heading);
+    if (!currentSheet || chFlow !== 'pull' || (!useDomBreaks && usedH + minNeededForPull > PULL_BACK_MAX_H_PT)) {
+      pushNewChapterSheet(ch.heading, false);
     }
     const chPageNum = currentSheet.pageNumber;
     realTocRows.push({ text: ch.heading, page: chPageNum, level: 0 });
@@ -161,11 +161,15 @@ export function paginateReportIntoA4Sheets(report) {
       const headingH = estimateHeadingH(sec.heading, 14);
 
       if (secFlow === 'next') {
-        if (usedH > 44) pushNewChapterSheet(ch.heading);
-      } else if (secFlow === 'pull') {
-        if (usedH + headingH + 24 > PULL_BACK_MAX_H_PT) pushNewChapterSheet(ch.heading);
-      } else if (usedH + headingH + firstParaH > MAX_BODY_H_PT) {
-        if (usedH > 46) pushNewChapterSheet(ch.heading);
+        if (usedH > 44 || (useDomBreaks && usedH > 0)) pushNewChapterSheet(ch.heading, false);
+      } else if (sec.autoBreak && usedH > 0) {
+        pushNewChapterSheet(ch.heading, true);
+      } else if (!useDomBreaks) {
+        if (secFlow === 'pull') {
+          if (usedH + headingH + 24 > PULL_BACK_MAX_H_PT) pushNewChapterSheet(ch.heading, false);
+        } else if (usedH + headingH + firstParaH > MAX_BODY_H_PT) {
+          if (usedH > 46) pushNewChapterSheet(ch.heading, false);
+        }
       }
 
       realTocRows.push({ text: sec.heading, page: currentSheet.pageNumber, level: 1 });
@@ -176,6 +180,7 @@ export function paginateReportIntoA4Sheets(report) {
         secId: sec.id,
         text: sec.heading,
         pageFlow: secFlow,
+        autoBreak: Boolean(sec.autoBreak),
       });
       usedH += headingH;
 
@@ -187,12 +192,16 @@ export function paginateReportIntoA4Sheets(report) {
         const pH = estimateParaH(p, style);
 
         if (pFlow === 'next') {
-          if (usedH > 20) pushNewChapterSheet(ch.heading);
-        } else if (pFlow === 'pull') {
-          if (usedH + Math.min(pH, 42) > PULL_BACK_MAX_H_PT) pushNewChapterSheet(ch.heading);
-        } else {
-          if (usedH + Math.min(pH, 92) > MAX_BODY_H_PT || (pH <= 140 && usedH + pH > MAX_BODY_H_PT)) {
-            pushNewChapterSheet(ch.heading);
+          if (usedH > 0) pushNewChapterSheet(ch.heading, false);
+        } else if (style.autoBreak && usedH > 0) {
+          pushNewChapterSheet(ch.heading, true);
+        } else if (!useDomBreaks) {
+          if (pFlow === 'pull') {
+            if (usedH + Math.min(pH, 42) > PULL_BACK_MAX_H_PT) pushNewChapterSheet(ch.heading, false);
+          } else {
+            if (usedH + Math.min(pH, 92) > MAX_BODY_H_PT || (pH <= 140 && usedH + pH > MAX_BODY_H_PT)) {
+              pushNewChapterSheet(ch.heading, false);
+            }
           }
         }
 
@@ -205,6 +214,7 @@ export function paginateReportIntoA4Sheets(report) {
           text: p,
           style,
           pageFlow: pFlow,
+          autoBreak: Boolean(style.autoBreak),
         });
         usedH += pH;
       });
@@ -212,12 +222,18 @@ export function paginateReportIntoA4Sheets(report) {
       if (sec.diagram) {
         const dFlow = sec.diagram.pageFlow || (sec.diagram.pageBreakBefore ? 'next' : 'auto');
         let dH = estimateDiagramH(sec.diagram);
-        if (dFlow === 'pull') {
-          const avail = PULL_BACK_MAX_H_PT - usedH;
-          if (avail < 120) pushNewChapterSheet(ch.heading);
-          else dH = Math.min(dH, avail);
-        } else if (shouldBreak(dH, dFlow) && usedH > 46) {
-          pushNewChapterSheet(ch.heading);
+        if (dFlow === 'next' && usedH > 0) {
+          pushNewChapterSheet(ch.heading, false);
+        } else if (sec.diagram.autoBreak && usedH > 0) {
+          pushNewChapterSheet(ch.heading, true);
+        } else if (!useDomBreaks) {
+          if (dFlow === 'pull') {
+            const avail = PULL_BACK_MAX_H_PT - usedH;
+            if (avail < 120) pushNewChapterSheet(ch.heading, false);
+            else dH = Math.min(dH, avail);
+          } else if (shouldBreak(dH, dFlow) && usedH > 46) {
+            pushNewChapterSheet(ch.heading, false);
+          }
         }
         currentSheet.blocks.push({
           id: `diag-${ch.number}-${sec.id}`,
@@ -226,6 +242,7 @@ export function paginateReportIntoA4Sheets(report) {
           secId: sec.id,
           diagram: sec.diagram,
           pageFlow: dFlow,
+          autoBreak: Boolean(sec.diagram.autoBreak),
         });
         usedH += dH;
         realLofRows.push([
@@ -238,10 +255,12 @@ export function paginateReportIntoA4Sheets(report) {
       if (sec.table) {
         const tFlow = sec.table.pageFlow || 'auto';
         const tH = estimateTableH(sec.table);
-        if (tFlow === 'next' && usedH > 20) {
-          pushNewChapterSheet(ch.heading);
-        } else if (tFlow !== 'pull' && tH <= MAX_BODY_H_PT - 20 && usedH + tH > limitForFlow(tFlow)) {
-          if (usedH > 46) pushNewChapterSheet(ch.heading);
+        if (tFlow === 'next' && usedH > 0) {
+          pushNewChapterSheet(ch.heading, false);
+        } else if (sec.table.autoBreak && usedH > 0) {
+          pushNewChapterSheet(ch.heading, true);
+        } else if (!useDomBreaks && tFlow !== 'pull' && tH <= MAX_BODY_H_PT - 20 && usedH + tH > limitForFlow(tFlow)) {
+          if (usedH > 46) pushNewChapterSheet(ch.heading, false);
         }
         currentSheet.blocks.push({
           id: `tbl-${ch.number}-${sec.id}`,
@@ -250,6 +269,7 @@ export function paginateReportIntoA4Sheets(report) {
           secId: sec.id,
           table: sec.table,
           pageFlow: tFlow,
+          autoBreak: Boolean(sec.table.autoBreak),
         });
         usedH += Math.min(tH, MAX_BODY_H_PT - 40);
         if (ch.number === 4 || ch.number === 7) {
@@ -265,10 +285,12 @@ export function paginateReportIntoA4Sheets(report) {
         sec.codeBlocks.forEach((cb, cbIdx) => {
           const cFlow = cb.pageFlow || 'auto';
           const cH = estimateCodeH(cb);
-          if (cFlow === 'next' && usedH > 20) {
-            pushNewChapterSheet(ch.heading);
-          } else if (cFlow !== 'pull' && cH <= MAX_BODY_H_PT - 30 && usedH + cH > MAX_BODY_H_PT) {
-            if (usedH > 46) pushNewChapterSheet(ch.heading);
+          if (cFlow === 'next' && usedH > 0) {
+            pushNewChapterSheet(ch.heading, false);
+          } else if (cb.autoBreak && usedH > 0) {
+            pushNewChapterSheet(ch.heading, true);
+          } else if (!useDomBreaks && cFlow !== 'pull' && cH <= MAX_BODY_H_PT - 30 && usedH + cH > MAX_BODY_H_PT) {
+            if (usedH > 46) pushNewChapterSheet(ch.heading, false);
           }
           currentSheet.blocks.push({
             id: `code-${ch.number}-${sec.id}-${cbIdx}`,
@@ -278,6 +300,7 @@ export function paginateReportIntoA4Sheets(report) {
             codeIdx: cbIdx,
             codeBlock: cb,
             pageFlow: cFlow,
+            autoBreak: Boolean(cb.autoBreak),
           });
           usedH += cH;
         });
@@ -286,13 +309,26 @@ export function paginateReportIntoA4Sheets(report) {
       if (sec.screenshots?.length) {
         sec.screenshots.forEach((sc, scIdx) => {
           const scFlow = sc.pageFlow || 'auto';
-          let scH = 220 * (sc.scale || 1) + 34;
-          if (scFlow === 'pull') {
-            const avail = PULL_BACK_MAX_H_PT - usedH;
-            if (avail < 120) pushNewChapterSheet(ch.heading);
-            else scH = Math.min(scH, avail);
-          } else if (shouldBreak(scH, scFlow) && usedH > 46) {
-            pushNewChapterSheet(ch.heading);
+          const scBox = computeDiagramBox({
+            scale: sc.scale || 1,
+            width: sc.width || 640,
+            height: sc.height || 360,
+            wrap: sc.wrap || 'inline',
+            crop: sc.crop || 'auto',
+          });
+          let scH = scBox.heightPt + 34;
+          if (scFlow === 'next' && usedH > 0) {
+            pushNewChapterSheet(ch.heading, false);
+          } else if (sc.autoBreak && usedH > 0) {
+            pushNewChapterSheet(ch.heading, true);
+          } else if (!useDomBreaks) {
+            if (scFlow === 'pull') {
+              const avail = PULL_BACK_MAX_H_PT - usedH;
+              if (avail < 120) pushNewChapterSheet(ch.heading, false);
+              else scH = Math.min(scH, avail);
+            } else if (shouldBreak(scH, scFlow) && usedH > 46) {
+              pushNewChapterSheet(ch.heading, false);
+            }
           }
           currentSheet.blocks.push({
             id: `sc-${ch.number}-${sec.id}-${scIdx}`,
@@ -302,6 +338,7 @@ export function paginateReportIntoA4Sheets(report) {
             scIdx,
             screenshot: sc,
             pageFlow: scFlow,
+            autoBreak: Boolean(sc.autoBreak),
           });
           usedH += scH;
           realLofRows.push([
@@ -319,11 +356,15 @@ export function paginateReportIntoA4Sheets(report) {
         const subH = estimateHeadingH(sub.heading, 12);
 
         if (subFlow === 'next') {
-          if (usedH > 44) pushNewChapterSheet(ch.heading);
-        } else if (subFlow === 'pull') {
-          if (usedH + subH + 24 > PULL_BACK_MAX_H_PT) pushNewChapterSheet(ch.heading);
-        } else if (usedH + subH + subFirstH > MAX_BODY_H_PT) {
-          if (usedH > 46) pushNewChapterSheet(ch.heading);
+          if (usedH > 0) pushNewChapterSheet(ch.heading, false);
+        } else if (sub.autoBreak && usedH > 0) {
+          pushNewChapterSheet(ch.heading, true);
+        } else if (!useDomBreaks) {
+          if (subFlow === 'pull') {
+            if (usedH + subH + 24 > PULL_BACK_MAX_H_PT) pushNewChapterSheet(ch.heading, false);
+          } else if (usedH + subH + subFirstH > MAX_BODY_H_PT) {
+            if (usedH > 46) pushNewChapterSheet(ch.heading, false);
+          }
         }
 
         realTocRows.push({ text: sub.heading, page: currentSheet.pageNumber, level: 2 });
@@ -335,6 +376,7 @@ export function paginateReportIntoA4Sheets(report) {
           subId: sub.id,
           text: sub.heading,
           pageFlow: subFlow,
+          autoBreak: Boolean(sub.autoBreak),
         });
         usedH += subH;
 
@@ -344,11 +386,15 @@ export function paginateReportIntoA4Sheets(report) {
           const pH = estimateParaH(p, style);
 
           if (pFlow === 'next') {
-            if (usedH > 20) pushNewChapterSheet(ch.heading);
-          } else if (pFlow === 'pull') {
-            if (usedH + Math.min(pH, 54) > PULL_BACK_MAX_H_PT) pushNewChapterSheet(ch.heading);
-          } else if (pH <= 140 && usedH + pH > MAX_BODY_H_PT) {
-            pushNewChapterSheet(ch.heading);
+            if (usedH > 0) pushNewChapterSheet(ch.heading, false);
+          } else if (style.autoBreak && usedH > 0) {
+            pushNewChapterSheet(ch.heading, true);
+          } else if (!useDomBreaks) {
+            if (pFlow === 'pull') {
+              if (usedH + Math.min(pH, 54) > PULL_BACK_MAX_H_PT) pushNewChapterSheet(ch.heading, false);
+            } else if (pH <= 140 && usedH + pH > MAX_BODY_H_PT) {
+              pushNewChapterSheet(ch.heading, false);
+            }
           }
 
           currentSheet.blocks.push({
@@ -361,6 +407,7 @@ export function paginateReportIntoA4Sheets(report) {
             text: p,
             style,
             pageFlow: pFlow,
+            autoBreak: Boolean(style.autoBreak),
           });
           usedH += pH;
         });
@@ -368,12 +415,18 @@ export function paginateReportIntoA4Sheets(report) {
         if (sub.diagram) {
           const sdFlow = sub.diagram.pageFlow || (sub.diagram.pageBreakBefore ? 'next' : 'auto');
           let dH = estimateDiagramH(sub.diagram);
-          if (sdFlow === 'pull') {
-            const avail = PULL_BACK_MAX_H_PT - usedH;
-            if (avail < 120) pushNewChapterSheet(ch.heading);
-            else dH = Math.min(dH, avail);
-          } else if (shouldBreak(dH, sdFlow) && usedH > 46) {
-            pushNewChapterSheet(ch.heading);
+          if (sdFlow === 'next' && usedH > 0) {
+            pushNewChapterSheet(ch.heading, false);
+          } else if (sub.diagram.autoBreak && usedH > 0) {
+            pushNewChapterSheet(ch.heading, true);
+          } else if (!useDomBreaks) {
+            if (sdFlow === 'pull') {
+              const avail = PULL_BACK_MAX_H_PT - usedH;
+              if (avail < 120) pushNewChapterSheet(ch.heading, false);
+              else dH = Math.min(dH, avail);
+            } else if (shouldBreak(dH, sdFlow) && usedH > 46) {
+              pushNewChapterSheet(ch.heading, false);
+            }
           }
           currentSheet.blocks.push({
             id: `sub-diag-${ch.number}-${sec.id}-${sub.id}`,
@@ -383,6 +436,7 @@ export function paginateReportIntoA4Sheets(report) {
             subId: sub.id,
             diagram: sub.diagram,
             pageFlow: sdFlow,
+            autoBreak: Boolean(sub.diagram.autoBreak),
           });
           usedH += dH;
           realLofRows.push([

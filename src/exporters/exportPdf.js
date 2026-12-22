@@ -1,5 +1,10 @@
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { getCjitsLogoAsset } from '../assets/cjitsCrest.js';
+import {
+  computeDiagramBox,
+  prepareExportDiagramImage,
+  WRAP_GAP_PT,
+} from '../engine/diagramLayout.js';
 
 // Strict A4 dimensions in PDF points (210mm x 297mm)
 const A4_W = 595.28;
@@ -93,10 +98,25 @@ export async function exportReportToPdf(report) {
   const pages = [];
   let page = null;
   let y = PAGE_BODY_TOP;
+  let wrapRect = null; // { x, yTop, yBottom, side, textX, textW }
+
+  function clearWrapIfPassed() {
+    if (wrapRect && y <= wrapRect.yBottom) {
+      wrapRect = null;
+    }
+  }
+
+  function flushWrap() {
+    if (wrapRect) {
+      y = Math.min(y, wrapRect.yBottom - 8);
+      wrapRect = null;
+    }
+  }
 
   function newPage() {
     page = pdfDoc.addPage([A4_W, A4_H]);
     y = PAGE_BODY_TOP;
+    wrapRect = null;
     pages.push(page);
     return page;
   }
@@ -167,12 +187,15 @@ export async function exportReportToPdf(report) {
       } else if (remainingSpace() >= leading) {
         y -= leading;
       }
+      clearWrapIfPassed();
       return;
     }
 
-    const lines = wrapText(text, times, fSize, CONTENT_W);
-    if (lines.length === 0) return;
-    const totalH = lines.length * leading;
+    clearWrapIfPassed();
+    const firstPassW = wrapRect ? wrapRect.textW : CONTENT_W;
+    const estLines = wrapText(text, times, fSize, firstPassW);
+    if (estLines.length === 0) return;
+    const totalH = estLines.length * leading;
 
     if (allowSplit && pFlow === 'next' && y < PAGE_BODY_TOP - 20) {
       newPage();
@@ -180,7 +203,7 @@ export async function exportReportToPdf(report) {
       if (allowSplit && y - Math.min(totalH, 2 * leading) < 44) {
         newPage();
       }
-    } else if (lines.length <= 3) {
+    } else if (estLines.length <= 3) {
       if (remainingSpace() < totalH) {
         newPage();
       }
@@ -190,43 +213,75 @@ export async function exportReportToPdf(report) {
       }
     }
 
-    for (let idx = 0; idx < lines.length; idx++) {
+    // Wrap words dynamically so lines widen cleanly once y flows below wrapRect.yBottom
+    let remainingWords = toWinAnsi(text).split(/\s+/).filter(Boolean);
+    const wordChunks = [];
+    while (remainingWords.length > 0) {
+      clearWrapIfPassed();
+      const activeX = wrapRect ? wrapRect.textX : M_LEFT;
+      const activeW = wrapRect ? wrapRect.textW : CONTENT_W;
+
+      let line = '';
+      let consumed = 0;
+      for (let wi = 0; wi < remainingWords.length; wi++) {
+        const w = remainingWords[wi];
+        const candidate = line ? `${line} ${w}` : w;
+        if (times.widthOfTextAtSize(candidate, fSize) <= activeW) {
+          line = candidate;
+          consumed = wi + 1;
+        } else {
+          if (!line) {
+            // Single long token exceeds active width: split character by character
+            let chunk = '';
+            for (const ch of w) {
+              if (times.widthOfTextAtSize(chunk + ch, fSize) <= activeW) chunk += ch;
+              else break;
+            }
+            line = chunk || w;
+            if (chunk && chunk.length < w.length) {
+              remainingWords[wi] = w.slice(chunk.length);
+              consumed = wi;
+            } else {
+              consumed = wi + 1;
+            }
+          }
+          break;
+        }
+      }
+      remainingWords = remainingWords.slice(consumed);
+      wordChunks.push({ line, activeX, activeW, isLast: remainingWords.length === 0 });
+
       if (allowSplit) {
-        const linesLeft = lines.length - idx;
         const floorY = pFlow === 'pull' ? 44 : PAGE_BODY_BOTTOM;
-        if (linesLeft <= 2 && y - linesLeft * leading < floorY) {
-          newPage();
-        } else if (y - leading < floorY) {
+        if (y - leading < floorY) {
           newPage();
         }
       }
 
-      const line = lines[idx];
       const lineW = times.widthOfTextAtSize(line, fSize);
-      const isLast = idx === lines.length - 1;
       const words = line.split(' ');
-
       if (align === 'center') {
-        page.drawText(line, { x: M_LEFT + Math.max(0, (CONTENT_W - lineW) / 2), y, size: fSize, font: times, color: ink });
+        page.drawText(line, { x: activeX + Math.max(0, (activeW - lineW) / 2), y, size: fSize, font: times, color: ink });
       } else if (align === 'right') {
-        page.drawText(line, { x: M_LEFT + Math.max(0, CONTENT_W - lineW), y, size: fSize, font: times, color: ink });
-      } else if (align === 'justify' && !isLast && words.length > 1) {
+        page.drawText(line, { x: activeX + Math.max(0, activeW - lineW), y, size: fSize, font: times, color: ink });
+      } else if (align === 'justify' && !wordChunks[wordChunks.length - 1].isLast && words.length > 1) {
         const wordsWidth = words.reduce((acc, w) => acc + times.widthOfTextAtSize(w, fSize), 0);
-        const spaceWidth = (CONTENT_W - wordsWidth) / (words.length - 1);
+        const spaceWidth = (activeW - wordsWidth) / (words.length - 1);
         if (spaceWidth < fSize * 1.45) {
-          let xCursor = M_LEFT;
+          let xCursor = activeX;
           words.forEach((w) => {
             page.drawText(w, { x: xCursor, y, size: fSize, font: times, color: ink });
             xCursor += times.widthOfTextAtSize(w, fSize) + spaceWidth;
           });
         } else {
-          page.drawText(line, { x: M_LEFT, y, size: fSize, font: times, color: ink });
+          page.drawText(line, { x: activeX, y, size: fSize, font: times, color: ink });
         }
       } else {
-        page.drawText(line, { x: M_LEFT, y, size: fSize, font: times, color: ink });
+        page.drawText(line, { x: activeX, y, size: fSize, font: times, color: ink });
       }
       y -= leading;
     }
+    clearWrapIfPassed();
     y -= 8; // Consistent paragraph spacing
   }
 
@@ -236,6 +291,7 @@ export async function exportReportToPdf(report) {
   }
 
   function drawLeftHeading(text, size, extraTop = 10, extraBottom = 6, minFollowSpace = 72) {
+    flushWrap();
     const lines = wrapText(text, timesBold, size, CONTENT_W);
     const leading = size * 1.35;
     const headingH = extraTop + lines.length * leading + extraBottom;
@@ -293,6 +349,7 @@ export async function exportReportToPdf(report) {
   }
 
   function drawTable(tableSpec, fontSize = 9.5, colRatios = null, allowMultiPage = true) {
+    flushWrap();
     if (!tableSpec || !tableSpec.headers?.length) return;
     const { headers, rows, caption, hideHeader } = tableSpec;
     const cols = headers.length;
@@ -402,7 +459,92 @@ export async function exportReportToPdf(report) {
     }
   }
 
+  async function drawFigureBlock(dataUrl, figureMeta, caption = '') {
+    if (!dataUrl) return;
+    flushWrap();
+    try {
+      const wrap = figureMeta?.wrap || 'inline';
+      const crop = figureMeta?.crop || 'auto';
+      const isWrapped = wrap === 'left' || wrap === 'right';
+      const box = computeDiagramBox(figureMeta, { wrap, crop });
+
+      const prepared = await prepareExportDiagramImage(dataUrl, {
+        crop,
+        targetWidthPx: box.widthPx,
+      });
+      const imgDataUrl = prepared.dataUrl || dataUrl;
+      const bytes = dataUrlToBytes(imgDataUrl);
+      const img =
+        imgDataUrl.includes('image/jpeg') || imgDataUrl.includes('image/jpg')
+          ? await pdfDoc.embedJpg(bytes)
+          : await pdfDoc.embedPng(bytes);
+
+      // Recompute with actual cropped image dimensions so aspect ratio is exact
+      const finalBox = computeDiagramBox(figureMeta, {
+        wrap,
+        crop: prepared.cropped ? 'auto' : crop,
+        naturalWidth: img.width,
+        naturalHeight: img.height,
+      });
+      const w = finalBox.widthPt;
+      const h = finalBox.heightPt;
+
+      const captionMaxW = isWrapped ? Math.max(w, 120) : CONTENT_W;
+      const captionLines = caption ? wrapText(caption, timesItalic, 10.5, captionMaxW) : [];
+      const captionLeading = 10.5 * 1.3;
+      const captionGapPt = 16; // fixed clear gap between image bottom and caption baseline
+      const captionH = captionLines.length * captionLeading + (caption ? captionGapPt + 6 : 0);
+
+      // Keep image AND caption together on the same page
+      ensureSpace(h + 8 + captionH);
+
+      if (isWrapped) {
+        const figTopY = y;
+        const figX = wrap === 'left' ? M_LEFT : M_LEFT + CONTENT_W - w;
+        page.drawImage(img, { x: figX, y: figTopY - h, width: w, height: h });
+
+        let capY = figTopY - h - captionGapPt;
+        captionLines.forEach((ln) => {
+          const lw = timesItalic.widthOfTextAtSize(ln, 10.5);
+          const capCenterX = figX + w / 2 - lw / 2;
+          const clampedX = Math.max(M_LEFT, Math.min(capCenterX, M_LEFT + CONTENT_W - lw));
+          page.drawText(ln, {
+            x: clampedX,
+            y: capY,
+            size: 10.5,
+            font: timesItalic,
+            color: muted,
+          });
+          capY -= captionLeading;
+        });
+
+        wrapRect = {
+          x: figX,
+          yTop: figTopY,
+          yBottom: capY - 2,
+          side: wrap,
+          textX: wrap === 'left' ? M_LEFT + w + WRAP_GAP_PT : M_LEFT,
+          textW: CONTENT_W - w - WRAP_GAP_PT,
+        };
+        // Keep y at figTopY so following paragraph text wraps cleanly beside the figure
+        y = figTopY;
+      } else {
+        page.drawImage(img, {
+          x: M_LEFT + (CONTENT_W - w) / 2,
+          y: y - h,
+          width: w,
+          height: h,
+        });
+        y -= h + captionGapPt;
+        if (caption) drawCenteredText(caption, timesItalic, 10.5, muted, 10, false, false);
+      }
+    } catch {
+      // ignore image embed failure
+    }
+  }
+
   function drawCodeBlock(title, code) {
+    flushWrap();
     const rawLines = toWinAnsi(code).split(/\r?\n/).slice(0, 26);
     const fontSize = 9;
     const leading = 11;
@@ -578,6 +720,7 @@ export async function exportReportToPdf(report) {
     if (chIdx === 0 || chFlow !== 'pull' || remainingSpace() < 110) {
       newPage();
     } else {
+      flushWrap();
       y -= 10;
     }
     const chPageNum = pages.length;
@@ -604,13 +747,13 @@ export async function exportReportToPdf(report) {
 
       (sec.paragraphs || []).forEach((p, pIdx) => drawJustifiedParagraph(p, 12, true, sec.paraStyles?.[pIdx]));
       if (sec.diagram?.pngDataUrl) {
+        flushWrap();
         const dFlow = sec.diagram.pageFlow || (sec.diagram.pageBreakBefore ? 'next' : 'auto');
         if (dFlow === 'next' && y < PAGE_BODY_TOP - 42) newPage();
-        const diagMaxH = Math.round(240 * (sec.diagram.scale || 1));
-        await drawEmbeddedImage(
+        await drawFigureBlock(
           sec.diagram.pngDataUrl,
-          `${sec.diagram.figureNumber}: ${sec.diagram.title}`,
-          dFlow === 'pull' ? Math.min(diagMaxH, Math.max(120, y - 82)) : diagMaxH
+          sec.diagram,
+          `${sec.diagram.figureNumber}: ${sec.diagram.title}`
         );
         realFigureRows.push([
           sec.diagram.figureNumber.replace(/^Fig\s*/i, ''),
@@ -644,12 +787,18 @@ export async function exportReportToPdf(report) {
       if (sec.screenshots?.length) {
         for (let i = 0; i < sec.screenshots.length; i++) {
           const sc = sec.screenshots[i];
+          flushWrap();
           if (sc.pageFlow === 'next' && y < PAGE_BODY_TOP - 42) newPage();
-          const scMaxH = Math.round(220 * (sc.scale || 1));
-          await drawEmbeddedImage(
+          await drawFigureBlock(
             sc.dataUrl,
-            `Fig 8.1.${i + 1}: ${sc.caption || sc.name || 'Output Screen'}`,
-            sc.pageFlow === 'pull' ? Math.min(scMaxH, Math.max(120, y - 82)) : scMaxH
+            {
+              scale: sc.scale || 1,
+              width: sc.width || 640,
+              height: sc.height || 360,
+              wrap: sc.wrap || 'inline',
+              crop: sc.crop || 'auto',
+            },
+            `Fig 8.1.${i + 1}: ${sc.caption || sc.name || 'Output Screen'}`
           );
           realFigureRows.push([`8.1.${i + 1}`, sc.caption || sc.name || `Output Screen ${i + 1}`, String(pages.length)]);
         }
@@ -673,13 +822,13 @@ export async function exportReportToPdf(report) {
 
         (sub.paragraphs || []).forEach((p, pIdx) => drawJustifiedParagraph(p, 12, true, sub.paraStyles?.[pIdx]));
         if (sub.diagram?.pngDataUrl) {
+          flushWrap();
           const sdFlow = sub.diagram.pageFlow || (sub.diagram.pageBreakBefore ? 'next' : 'auto');
           if (sdFlow === 'next' && y < PAGE_BODY_TOP - 42) newPage();
-          const subDiagH = Math.round(240 * (sub.diagram.scale || 1));
-          await drawEmbeddedImage(
+          await drawFigureBlock(
             sub.diagram.pngDataUrl,
-            `${sub.diagram.figureNumber}: ${sub.diagram.title}`,
-            sdFlow === 'pull' ? Math.min(subDiagH, Math.max(120, y - 82)) : subDiagH
+            sub.diagram,
+            `${sub.diagram.figureNumber}: ${sub.diagram.title}`
           );
           realFigureRows.push([
             sub.diagram.figureNumber.replace(/^Fig\s*/i, ''),
