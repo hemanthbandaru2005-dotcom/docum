@@ -12,7 +12,7 @@
     font-family: var(--font-sans);
     background-color: #f8fafc;
     color: #0f172a;
-    overflow-x: hidden;
+    overflow-x: clip;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -28,7 +28,7 @@
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: none;
   }
 }
 
@@ -39,7 +39,7 @@
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: none;
   }
 }
 
@@ -64,11 +64,11 @@
 }
 
 .animate-fade-up {
-  animation: fadeSlideUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: fadeSlideUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .animate-view-in {
-  animation: viewSwitchIn 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: viewSwitchIn 0.36s cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .animate-float-gentle {
@@ -173,7 +173,7 @@
     outline: none !important;
     overflow: hidden !important;
     box-sizing: border-box !important;
-    background: #ffffff !important;
+    background-color: #ffffff;
     break-inside: avoid !important;
     page-break-inside: avoid !important;
     break-after: page !important;
@@ -213,6 +213,14 @@
   #print-root .a4-sheet-body {
     cursor: default !important;
     outline: none !important;
+  }
+
+  #print-root .show-marks p::after,
+  #print-root .show-marks h2::after,
+  #print-root .show-marks h3::after,
+  #print-root .show-marks h4::after {
+    content: none !important;
+    display: none !important;
   }
 }
 
@@ -258,6 +266,25 @@
   overflow: hidden;
   outline: none;
   cursor: text;
+}
+
+.a4-sheet-body p {
+  min-height: 1.5em;
+}
+
+@keyframes floatBarIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+.floating-toolbar-anim {
+  animation: floatBarIn 0.16s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .a4-chapter-heading {
@@ -323,15 +350,84 @@
   flex-shrink: 0;
 }
 
-.is-edit-mode [contenteditable="true"] {
-  outline: 1px dashed rgba(249, 115, 22, 0.28);
+.a4-page ::selection {
+  background: #b9d4f6;
+  color: inherit;
+}
+
+.show-marks p::after,
+.show-marks h2::after,
+.show-marks h3::after,
+.show-marks h4::after {
+  content: '¶';
+  color: #94a3b8;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  font-size: 9pt;
+  font-weight: 400;
+  font-style: normal;
+  margin-left: 2px;
+  pointer-events: none;
+  user-select: none;
+}
+
+.is-edit-mode .a4-sheet-body {
+  outline: none;
+  caret-color: #111827;
+}
+
+.is-edit-mode [data-fp-field]:hover,
+.is-edit-mode [data-fp-title]:hover,
+.is-edit-mode [data-fp-para]:hover,
+.is-edit-mode [data-fp-member-name]:hover,
+.is-edit-mode [data-fp-member-roll]:hover,
+.is-edit-mode [data-fp-mission]:hover,
+.is-edit-mode [data-fp-vision-bullet]:hover,
+.is-edit-mode [data-fp-mission-bullet]:hover,
+.is-edit-mode [data-fp-peo-code]:hover,
+.is-edit-mode [data-fp-peo-text]:hover,
+.is-edit-mode [data-fp-pso-code]:hover,
+.is-edit-mode [data-fp-pso-text]:hover,
+.is-edit-mode [data-fp-po-code]:hover,
+.is-edit-mode [data-fp-po-text]:hover,
+.is-edit-mode [data-toc-title]:hover,
+.is-edit-mode [data-toc-text]:hover,
+.is-edit-mode [data-toc-page]:hover,
+.is-edit-mode [data-lof-title]:hover,
+.is-edit-mode [data-lof-sl]:hover,
+.is-edit-mode [data-lof-content]:hover,
+.is-edit-mode [data-lof-page]:hover,
+.is-edit-mode .a4-caption[contenteditable="true"]:hover {
+  outline: 1px solid rgba(43, 87, 154, 0.35);
   outline-offset: 2px;
   border-radius: 2px;
 }
 
-.is-edit-mode [contenteditable="true"]:focus {
-  outline: 1.5px solid rgba(234, 88, 12, 0.7);
-  background: rgba(255, 247, 237, 0.35);
+.is-edit-mode [data-fp-field]:focus,
+.is-edit-mode [data-fp-title]:focus,
+.is-edit-mode [data-fp-para]:focus,
+.is-edit-mode [data-fp-member-name]:focus,
+.is-edit-mode [data-fp-member-roll]:focus,
+.is-edit-mode [data-fp-mission]:focus,
+.is-edit-mode [data-fp-vision-bullet]:focus,
+.is-edit-mode [data-fp-mission-bullet]:focus,
+.is-edit-mode [data-fp-peo-code]:focus,
+.is-edit-mode [data-fp-peo-text]:focus,
+.is-edit-mode [data-fp-pso-code]:focus,
+.is-edit-mode [data-fp-pso-text]:focus,
+.is-edit-mode [data-fp-po-code]:focus,
+.is-edit-mode [data-fp-po-text]:focus,
+.is-edit-mode [data-toc-title]:focus,
+.is-edit-mode [data-toc-text]:focus,
+.is-edit-mode [data-toc-page]:focus,
+.is-edit-mode [data-lof-title]:focus,
+.is-edit-mode [data-lof-sl]:focus,
+.is-edit-mode [data-lof-content]:focus,
+.is-edit-mode [data-lof-page]:focus,
+.is-edit-mode .a4-caption[contenteditable="true"]:focus {
+  outline: 1.5px solid rgba(43, 87, 154, 0.72);
+  outline-offset: 2px;
+  background: rgba(234, 241, 250, 0.45);
+  border-radius: 2px;
 }
 
 .word-figure-box {

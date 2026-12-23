@@ -1,52 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlignCenter,
-  AlignJustify,
-  AlignLeft,
-  AlignRight,
-  ArrowDown,
-  ArrowUp,
-  Bold,
-  CaseSensitive,
-  Check,
-  Columns2,
-  Download,
-  Edit3,
-  Eraser,
-  Eye,
-  FileDown,
-  FileText,
-  GripVertical,
-  Highlighter,
-  ImagePlus,
-  IndentDecrease,
-  IndentIncrease,
-  Italic,
-  Link2,
-  List,
-  ListOrdered,
-  Loader2,
-  Maximize2,
-  Minimize2,
-  Palette,
-  Redo2,
-  Save,
-  ScissorsLineDashed,
-  Search,
-  Sparkles,
-  Stamp,
-  Strikethrough,
-  Subscript,
-  Superscript,
-  Table2,
-  Trash2,
-  Underline,
-  Undo2,
-  WrapText,
-  X,
-  ZoomIn,
-  ZoomOut,
-} from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { Link2, Loader2, X } from 'lucide-react';
+import { WordRibbon } from './WordRibbon';
+import { WordMiniToolbar } from './WordMiniToolbar';
 import { CjitsCrestSvg } from './CjitsCrestSvg';
 import { extractChaptersFromSheetBodies } from '../engine/wordDocSerializer';
 import { paginateReportIntoA4Sheets } from '../engine/a4Paginator';
@@ -191,17 +147,30 @@ function buildSheetBlocksHtml(blocks) {
 
     if (blk.type === 'paragraph') {
       const st = blk.style || {};
-      const bodyHtml = !blk.text || !blk.text.trim() ? '<br />' : escapeHtml(blk.text);
+      const bodyHtml = st.html
+        ? st.html
+        : !blk.text || !blk.text.trim()
+        ? '<br />'
+        : escapeHtml(blk.text);
       const fontFam = st.fontFamily || "'Times New Roman',Times,serif";
       const pullAttr =
         st.pageFlow === 'pull' || blk.pageFlow === 'pull' ? ' data-pull="true"' : '';
       const contAttr = st.isContinuation ? ' data-continuation="true"' : '';
+      const extraWeight = st.fontWeight ? `;font-weight:${st.fontWeight}` : '';
+      const extraStyle = st.fontStyle ? `;font-style:${st.fontStyle}` : '';
+      const extraColor = st.color ? `;color:${st.color}` : '';
+      const extraBg = st.backgroundColor ? `;background-color:${st.backgroundColor}` : '';
+      const extraBorder = st.border ? `;border:${st.border}` : '';
+      const extraBorderB = st.borderBottom ? `;border-bottom:${st.borderBottom}` : '';
+      const extraBorderL = st.borderLeft ? `;border-left:${st.borderLeft}` : '';
+      const extraPad = st.padding ? `;padding:${st.padding}` : '';
+      const extraPadL = st.paddingLeft ? `;padding-left:${st.paddingLeft}` : '';
       parts.push(
         `<p${pullAttr}${contAttr} style="font-family:${fontFam};font-size:${
           st.fontSize || 12
         }pt;line-height:${st.lineSpacing || 1.5};text-align:${
           st.align || 'justify'
-        };margin:0 0 8pt 0;">${bodyHtml}</p>`
+        };margin:0 0 8pt 0${extraWeight}${extraStyle}${extraColor}${extraBg}${extraBorder}${extraBorderB}${extraBorderL}${extraPad}${extraPadL};">${bodyHtml}</p>`
       );
       continue;
     }
@@ -375,14 +344,40 @@ export function ReportPreview({
   const [pdfPreviewLoading, setPdfPreviewLoading] = useState(false);
   const [hydrateNonce, setHydrateNonce] = useState(0);
   const [resizeOverlayRect, setResizeOverlayRect] = useState(null);
+  const [pageColor, setPageColor] = useState('#ffffff');
+  const [showFormattingMarks, setShowFormattingMarks] = useState(false);
+  const [showRuler, setShowRuler] = useState(true);
+  const [showNavPane, setShowNavPane] = useState(true);
+  const [spellCheckOn, setSpellCheckOn] = useState(true);
+  const [docThemeId, setDocThemeId] = useState('classic');
+  const [statsOpen, setStatsOpen] = useState(false);
+  const [formatPainterActive, setFormatPainterActive] = useState(false);
+  const [floatBarPos, setFloatBarPos] = useState(null); // { top, left } above selected text
+  const [activeFormats, setActiveFormats] = useState({
+    bold: false,
+    italic: false,
+    underline: false,
+    strikeThrough: false,
+  });
 
   const deskRef = useRef(null);
   const resizeDragRef = useRef(null);
   const selectedDiagramKeyRef = useRef('');
   const cleanupSnapshotRef = useRef(null);
+  const lastActiveParagraphRef = useRef(null);
+  const formatPainterStyleRef = useRef(null);
+  const savedSelRangeRef = useRef(null);
+  const syncTimerRef = useRef(null);
+  const pendingSyncedRef = useRef(null);
   const sheetCardRefs = useRef({});
   const sheetBodyRefs = useRef({});
   const frontPageRefs = useRef({});
+  const tocCardRefs = useRef({});
+  const lofCardRef = useRef(null);
+  const tocDirtyRef = useRef(false);
+  const lofDirtyRef = useRef(false);
+  const [tocRevision, setTocRevision] = useState(0);
+  const [lofRevision, setLofRevision] = useState(0);
   const activeSheetIdRef = useRef(null);
   const hydratedSigRef = useRef('');
   const pendingFocusRef = useRef(null);
@@ -542,7 +537,7 @@ export function ReportPreview({
         );
         if (rebound) {
           const ringEl = rebound.querySelector('.word-media-frame') || rebound;
-          ringEl.classList.add('ring-2', 'ring-[#F97316]');
+          ringEl.classList.add('ring-2', 'ring-[#2B579A]');
           targetEl = rebound;
           setSelectedFigureEl(rebound);
           setSelectedFigureScale(parseFloat(rebound.getAttribute('data-scale') || '1') || 1);
@@ -587,7 +582,137 @@ export function ReportPreview({
     marginsPreset,
   ]);
 
-  // Print only the live .a4-page sheets (including latest unsaved edits) via #print-root
+  // Track text selection inside editable sheets to position MS Word 2-row Mini Toolbar
+  useEffect(() => {
+    if (!isEditMode) {
+      setFloatBarPos(null);
+      return;
+    }
+    const updateFloatingBar = () => {
+      const activeEl = document.activeElement;
+      if (
+        activeEl &&
+        (activeEl.closest?.('[data-mini-toolbar="true"]') ||
+          activeEl.closest?.('[data-word-ribbon="true"]'))
+      ) {
+        return; // Keep saved selection & toolbar open while interacting with dropdowns/inputs
+      }
+      const sel = window.getSelection();
+      const deskEl = deskRef.current;
+      if (!sel || sel.rangeCount === 0 || !deskEl) {
+        setFloatBarPos(null);
+        return;
+      }
+      const anchor = sel.anchorNode;
+      if (!anchor || !deskEl.contains(anchor)) {
+        return;
+      }
+      try {
+        savedSelRangeRef.current = sel.getRangeAt(0).cloneRange();
+      } catch {
+        // ignore invalid range
+      }
+      try {
+        setActiveFormats({
+          bold: document.queryCommandState('bold'),
+          italic: document.queryCommandState('italic'),
+          underline: document.queryCommandState('underline'),
+          strikeThrough: document.queryCommandState('strikeThrough'),
+        });
+      } catch {
+        // ignore queryCommandState failures
+      }
+      const pEl = (anchor.nodeType === 1 ? anchor : anchor.parentElement)?.closest?.(
+        'p, h2, h3, h4, li, div[data-fp-field], span[data-toc-text], span[data-toc-page], td[data-lof-sl], td[data-lof-content], td[data-lof-page]'
+      );
+      if (pEl && deskEl.contains(pEl)) {
+        lastActiveParagraphRef.current = pEl;
+      }
+      if (pEl && pEl.style) {
+        if (pEl.style.fontSize) setFontSize(parseFloat(pEl.style.fontSize) || 12);
+        if (pEl.style.lineHeight) setLineSpacing(parseFloat(pEl.style.lineHeight) || 1.5);
+        if (pEl.style.fontFamily) setFontFamily(pEl.style.fontFamily);
+      }
+      if (sel.isCollapsed || !sel.toString().trim()) {
+        setFloatBarPos(null);
+        return;
+      }
+      const range = sel.getRangeAt(0);
+      let rect = range.getBoundingClientRect();
+      if (!rect || (rect.width === 0 && rect.height === 0)) {
+        const rects = range.getClientRects?.();
+        rect = rects && rects.length > 0 ? rects[0] : null;
+      }
+      if (!rect || (rect.width === 0 && rect.height === 0)) {
+        setFloatBarPos(null);
+        return;
+      }
+      const clampedLeft = Math.min(Math.max(190, rect.left + rect.width / 2), window.innerWidth - 190);
+      const topAbove = rect.top - 64;
+      const top = topAbove >= 10 ? topAbove : Math.min(window.innerHeight - 72, rect.bottom + 8);
+      setFloatBarPos({ top, left: clampedLeft });
+    };
+
+    const handleMouseUpInDesk = () => {
+      requestAnimationFrame(updateFloatingBar);
+    };
+
+    const handleOutsideClick = (e) => {
+      if (
+        !e.target.closest?.('[data-mini-toolbar="true"]') &&
+        !e.target.closest?.('[data-word-ribbon="true"]') &&
+        !deskRef.current?.contains(e.target)
+      ) {
+        setFloatBarPos(null);
+      }
+    };
+
+    const deskElForEvents = deskRef.current;
+    document.addEventListener('selectionchange', updateFloatingBar);
+    document.addEventListener('mousedown', handleOutsideClick);
+    deskElForEvents?.addEventListener('mouseup', handleMouseUpInDesk);
+    window.addEventListener('scroll', updateFloatingBar, { passive: true });
+    window.addEventListener('resize', updateFloatingBar);
+    return () => {
+      document.removeEventListener('selectionchange', updateFloatingBar);
+      document.removeEventListener('mousedown', handleOutsideClick);
+      deskElForEvents?.removeEventListener('mouseup', handleMouseUpInDesk);
+      window.removeEventListener('scroll', updateFloatingBar);
+      window.removeEventListener('resize', updateFloatingBar);
+    };
+  }, [isEditMode]);
+
+  // Cleanup pending debounced sync timer on unmount
+  useEffect(() => {
+    return () => {
+      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+      if (inputRafRef.current) cancelAnimationFrame(inputRafRef.current);
+    };
+  }, []);
+
+  // Global keyboard shortcuts (Ctrl+S save, Ctrl+F Find & Replace)
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (syncTimerRef.current) {
+          clearTimeout(syncTimerRef.current);
+          syncTimerRef.current = null;
+        }
+        const latest = pendingSyncedRef.current || report;
+        pendingSyncedRef.current = null;
+        if (latest) onSaveToActivity(latest);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setRibbonTab('review');
+        setFindOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [report, onSaveToActivity]);
+
+    // Print only the live .a4-page sheets (including latest unsaved edits) via #print-root
   useEffect(() => {
     const cleanupPrintRoot = () => {
       const existing = document.getElementById('print-root');
@@ -618,13 +743,15 @@ export function ReportPreview({
         clone.querySelectorAll('[draggable]').forEach((el) => {
           el.removeAttribute('draggable');
         });
+        clone.classList.remove('show-marks');
+        clone.querySelectorAll('.show-marks').forEach((el) => el.classList.remove('show-marks'));
         clone.querySelectorAll('.ring-2, [class*="ring-"]').forEach((el) => {
-          el.classList.remove('ring-2', 'ring-[#F97316]');
+          el.classList.remove('ring-2', 'ring-[#F97316]', 'ring-[#2B579A]');
         });
         clone.querySelectorAll('[style*="cursor"]').forEach((el) => {
           el.style.cursor = 'default';
         });
-        clone.querySelectorAll('[data-resize-handle="true"]').forEach((el) => {
+        clone.querySelectorAll('[data-resize-handle="true"], [data-ui-control="true"]').forEach((el) => {
           el.remove();
         });
 
@@ -760,21 +887,114 @@ export function ReportPreview({
     });
   };
 
+  const extractTocAndLofFromDom = (baseReport) => {
+    const out = {};
+
+    const tocSheetsOrdered = sheets
+      .filter((s) => s.kind === 'toc' || s.kind === 'toc-cont')
+      .map((s) => tocCardRefs.current[s.id])
+      .filter(Boolean);
+    if (tocSheetsOrdered.length && (tocDirtyRef.current || Array.isArray(baseReport.customTocRows))) {
+      const titleEl = tocSheetsOrdered[0].querySelector('[data-toc-title="true"]');
+      if (titleEl) {
+        const t = (titleEl.textContent || '').trim();
+        if (t) out.tocTitle = t;
+      }
+      const rows = [];
+      tocSheetsOrdered.forEach((cardEl) => {
+        cardEl.querySelectorAll('[data-toc-row="true"]').forEach((rowEl) => {
+          const textEl = rowEl.querySelector('[data-toc-text="true"]');
+          const pageEl = rowEl.querySelector('[data-toc-page="true"]');
+          const level = parseInt(rowEl.getAttribute('data-toc-level') || '0', 10) || 0;
+          const text = (textEl?.textContent || '').trim();
+          const pageRaw = (pageEl?.textContent || '').trim();
+          const pageNum = /^\d+$/.test(pageRaw) ? Number(pageRaw) : pageRaw;
+          rows.push({ text, page: pageNum, level });
+        });
+      });
+      if (rows.length) out.customTocRows = rows;
+    }
+
+    const lofEl = lofCardRef.current;
+    if (lofEl && (lofDirtyRef.current || Array.isArray(baseReport.customLofRows))) {
+      const titleEl = lofEl.querySelector('[data-lof-title="true"]');
+      if (titleEl) {
+        const t = (titleEl.textContent || '').trim();
+        if (t) out.lofTitle = t;
+      }
+      const rows = [];
+      lofEl.querySelectorAll('[data-lof-row="true"]').forEach((tr) => {
+        const slEl = tr.querySelector('[data-lof-sl="true"]');
+        const contentEl = tr.querySelector('[data-lof-content="true"]');
+        const pageEl = tr.querySelector('[data-lof-page="true"]');
+        rows.push([
+          (slEl?.textContent || '').trim(),
+          (contentEl?.textContent || '').trim(),
+          (pageEl?.textContent || '').trim(),
+        ]);
+      });
+      if (rows.length) out.customLofRows = rows;
+    }
+
+    return out;
+  };
+
   const buildSyncedReportFromDomList = (domList) => {
     const updatedFrontPages = extractFrontPagesFromDom(report.frontPages);
-    if (!domList?.length) return { ...report, frontPages: updatedFrontPages };
+    const tocLofPatch = extractTocAndLofFromDom(report);
+    if (!domList?.length) return { ...report, frontPages: updatedFrontPages, ...tocLofPatch };
     const updatedChapters = extractChaptersFromSheetBodies(domList, report);
-    return { ...report, frontPages: updatedFrontPages, chapters: updatedChapters };
+    return { ...report, frontPages: updatedFrontPages, chapters: updatedChapters, ...tocLofPatch };
   };
 
   const buildSyncedReport = () => buildSyncedReportFromDomList(getOrderedSheetBodyEls());
+
+  const cancelPendingSync = () => {
+    if (syncTimerRef.current) {
+      clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
+    pendingSyncedRef.current = null;
+  };
+
+  const scheduleStateSync = (synced) => {
+    pendingSyncedRef.current = synced;
+    if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+    syncTimerRef.current = setTimeout(() => {
+      syncTimerRef.current = null;
+      const latest = pendingSyncedRef.current;
+      pendingSyncedRef.current = null;
+      if (latest) onUpdateReport(latest);
+    }, 240);
+  };
+
+  const restoreSavedSelection = () => {
+    const range = savedSelRangeRef.current;
+    if (!range) return;
+    const deskEl = deskRef.current;
+    if (!deskEl || !deskEl.contains(range.startContainer)) return;
+    const sel = window.getSelection();
+    if (!sel) return;
+    try {
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch {
+      // ignore detached range
+    }
+  };
+
+  const showTransientNotice = (msg, ms = 2600) => {
+    setCleanupNotice(msg);
+    setTimeout(() => setCleanupNotice(''), ms);
+  };
 
   const handleToggleEditMode = () => {
     if (!isEditMode) {
       setIsEditMode(true);
       return;
     }
-    // "Done": blur active field, flush all front-page + chapter + figure edits, and save immediately
+    // "Done": flush pending timer + blur active field + save front-page & chapter edits immediately
+    cancelPendingSync();
     if (document.activeElement && typeof document.activeElement.blur === 'function') {
       document.activeElement.blur();
     }
@@ -783,7 +1003,7 @@ export function ReportPreview({
     onSaveToActivity(synced);
     if (selectedFigureEl) {
       const prevRing = selectedFigureEl.querySelector('.word-media-frame') || selectedFigureEl;
-      prevRing.classList.remove('ring-2', 'ring-[#F97316]');
+      prevRing.classList.remove('ring-2', 'ring-[#F97316]', 'ring-[#2B579A]');
     }
     setSelectedFigureEl(null);
     setSelectedBlockKind('');
@@ -793,10 +1013,15 @@ export function ReportPreview({
     setActiveCellEl(null);
     setLinkModalOpen(false);
     setDragMode(false);
+    setFloatBarPos(null);
+    setFormatPainterActive(false);
+    formatPainterStyleRef.current = null;
+    lastActiveParagraphRef.current = null;
     setIsEditMode(false);
   };
 
   const commitChaptersAndMaybeReflow = (synced, forceRehydrate = false) => {
+    cancelPendingSync();
     onUpdateReport(synced);
     if (forceRehydrate) {
       setHydrateNonce((n) => n + 1);
@@ -813,24 +1038,35 @@ export function ReportPreview({
   };
 
   const handleSave = () => {
+    cancelPendingSync();
     const synced = buildSyncedReport();
     commitChaptersAndMaybeReflow(synced, false);
     onSaveToActivity(synced);
   };
 
+  const handlePrint = () => {
+    cancelPendingSync();
+    const synced = buildSyncedReport();
+    onUpdateReport(synced);
+    requestAnimationFrame(() => window.print());
+  };
+
   const handleDocx = () => {
+    cancelPendingSync();
     const synced = buildSyncedReport();
     commitChaptersAndMaybeReflow(synced, false);
     onExportDocx(synced);
   };
 
   const handlePdf = () => {
+    cancelPendingSync();
     const synced = buildSyncedReport();
     commitChaptersAndMaybeReflow(synced, false);
     onExportPdf(synced);
   };
 
   const handleOpenPdfModal = async () => {
+    cancelPendingSync();
     const synced = buildSyncedReport();
     commitChaptersAndMaybeReflow(synced, false);
     setPdfModalOpen(true);
@@ -862,39 +1098,141 @@ export function ReportPreview({
   };
 
   const execFormat = (cmd, value = null) => {
+    const sel = window.getSelection();
+    const anchor = sel?.anchorNode;
+    const isInsideFront = Boolean(
+      anchor &&
+        Object.values(frontPageRefs.current).some((card) => card && card.contains(anchor))
+    );
     document.execCommand(cmd, false, value);
-    findActiveSheetEl()?.focus();
+    try {
+      setActiveFormats({
+        bold: document.queryCommandState('bold'),
+        italic: document.queryCommandState('italic'),
+        underline: document.queryCommandState('underline'),
+        strikeThrough: document.queryCommandState('strikeThrough'),
+      });
+    } catch {
+      // ignore
+    }
+    if (!isInsideFront) {
+      const sheetEl = findActiveSheetEl();
+      sheetEl?.focus?.({ preventScroll: true });
+      if (sheetEl) {
+        const orderedEls = getOrderedSheetBodyEls();
+        const sIdx = orderedEls.indexOf(sheetEl);
+        if (sIdx !== -1 && (cmd === 'insertUnorderedList' || cmd === 'insertOrderedList' || cmd === 'removeFormat')) {
+          const cur = getLiveCursorInfo(sheetEl);
+          reflowLiveDom(sIdx, cur ? { sheetIdx: sIdx, ...cur } : null);
+        } else {
+          const synced = buildSyncedReport();
+          const nextSheets = paginateReportIntoA4Sheets(synced);
+          const nextChapterSig = nextSheets
+            .filter((s) => s.kind === 'chapter-body')
+            .map((s) => `${s.id}:${(s.blocks || []).length}`)
+            .join('|');
+          hydratedSigRef.current = `${synced.title}__${synced.generatedAt || 'init'}__${hydrateNonce}__${nextChapterSig}`;
+          scheduleStateSync(synced);
+        }
+      }
+    }
   };
 
   const getCursorParagraphEl = () => {
     const sel = window.getSelection();
-    const sheetEl = findActiveSheetEl();
-    if (!sel || sel.rangeCount === 0 || !sheetEl) return null;
-    let node = sel.anchorNode;
-    while (node && node !== sheetEl) {
-      if (node.nodeType === 1 && ['P', 'H2', 'H3', 'H4'].includes(node.tagName)) {
-        return node;
+    const deskEl = deskRef.current;
+    if (sel && sel.rangeCount > 0) {
+      let node = sel.anchorNode;
+      while (node && node !== deskEl) {
+        if (node.nodeType === 1 && ['P', 'H2', 'H3', 'H4'].includes(node.tagName)) {
+          lastActiveParagraphRef.current = node;
+          return node;
+        }
+        node = node.parentNode;
       }
-      node = node.parentNode;
+    }
+    if (lastActiveParagraphRef.current && lastActiveParagraphRef.current.isConnected) {
+      return lastActiveParagraphRef.current;
     }
     return null;
   };
 
-  const applyParagraphStyleAtCursor = (patch) => {
-    const el = getCursorParagraphEl();
-    if (!el) return;
-    if (patch.align) el.style.textAlign = patch.align;
-    if (patch.fontSize) {
-      el.style.fontSize = `${patch.fontSize}pt`;
-      setFontSize(patch.fontSize);
-    }
-    if (patch.lineSpacing) {
-      el.style.lineHeight = String(patch.lineSpacing);
-      setLineSpacing(patch.lineSpacing);
+  const applyInlineSpanStyle = (cssProp, cssValue) => {
+    restoreSavedSelection();
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return false;
+    const range = sel.getRangeAt(0);
+    if (!deskRef.current?.contains(range.commonAncestorContainer)) return false;
+    try {
+      const span = document.createElement('span');
+      span.style[cssProp] = cssValue;
+      const frag = range.extractContents();
+      span.appendChild(frag);
+      range.insertNode(span);
+      const nextRange = document.createRange();
+      nextRange.selectNodeContents(span);
+      sel.removeAllRanges();
+      sel.addRange(nextRange);
+      savedSelRangeRef.current = nextRange.cloneRange();
+      return true;
+    } catch {
+      return false;
     }
   };
 
-  const getTopLevelChildInSheet = (sheetEl, node) => {
+  const applyParagraphStyleAtCursor = (patch) => {
+    restoreSavedSelection();
+    const sel = window.getSelection();
+    const hasSelection = Boolean(
+      sel && sel.rangeCount > 0 && !sel.isCollapsed && sel.toString().trim()
+    );
+    let touchedEl = getCursorParagraphEl();
+
+    if (patch.fontFamily) {
+      setFontFamily(patch.fontFamily);
+      if (hasSelection && applyInlineSpanStyle('fontFamily', patch.fontFamily)) {
+        touchedEl = touchedEl || lastActiveParagraphRef.current;
+      } else if (touchedEl) {
+        touchedEl.style.fontFamily = patch.fontFamily;
+      }
+    }
+    if (patch.fontSize) {
+      setFontSize(patch.fontSize);
+      if (hasSelection && applyInlineSpanStyle('fontSize', `${patch.fontSize}pt`)) {
+        touchedEl = touchedEl || lastActiveParagraphRef.current;
+      } else if (touchedEl) {
+        touchedEl.style.fontSize = `${patch.fontSize}pt`;
+      }
+    }
+    if (patch.align && touchedEl) {
+      touchedEl.style.textAlign = patch.align;
+    }
+    if (patch.lineSpacing && touchedEl) {
+      touchedEl.style.lineHeight = String(patch.lineSpacing);
+      setLineSpacing(patch.lineSpacing);
+    }
+
+    const sheetEl = touchedEl?.closest?.('.a4-sheet-body');
+    if (sheetEl) {
+      const orderedEls = getOrderedSheetBodyEls();
+      const sIdx = orderedEls.indexOf(sheetEl);
+      if (sIdx !== -1) {
+        const cur = getLiveCursorInfo(sheetEl);
+        reflowLiveDom(sIdx, cur ? { sheetIdx: sIdx, ...cur } : null);
+      }
+    } else {
+      scheduleStateSync(buildSyncedReport());
+    }
+  };
+
+  const getTopLevelChildInSheet = (sheetEl, node, offset = 0) => {
+    if (!sheetEl || !node) return null;
+    // Chrome sometimes places the caret directly on the sheetEl container instead of inside a child <p>
+    if (node === sheetEl) {
+      const count = sheetEl.children.length;
+      if (count === 0) return null;
+      return sheetEl.children[Math.min(Math.max(0, offset), count - 1)] || null;
+    }
     let cur = node;
     while (cur && cur.parentNode !== sheetEl) {
       cur = cur.parentNode;
@@ -1009,13 +1347,16 @@ export function ReportPreview({
     Boolean(
       node &&
         node.nodeType === 1 &&
-        node.tagName === 'P' &&
+        (node.tagName === 'P' || node.tagName === 'DIV') &&
         !node.getAttribute('data-role') &&
         !node.querySelector?.('img, svg, table, pre') &&
         !node.classList?.contains('a4-caption') &&
         !node.hasAttribute?.('data-table-caption') &&
         !node.hasAttribute?.('data-code-title')
     );
+
+  const isHeadingBlock = (node) =>
+    Boolean(node && node.nodeType === 1 && ['H2', 'H3', 'H4'].includes(node.tagName));
 
   const isBlankPlainParagraph = (node) =>
     isPlainParagraph(node) &&
@@ -1097,13 +1438,15 @@ export function ReportPreview({
     if (!sel || sel.rangeCount === 0 || !sheetEl || !sheetEl.contains(sel.anchorNode)) {
       return null;
     }
-    const topChild = getTopLevelChildInSheet(sheetEl, sel.anchorNode);
+    const topChild = getTopLevelChildInSheet(sheetEl, sel.anchorNode, sel.anchorOffset);
     if (!topChild) return null;
     const childIdx = Array.from(sheetEl.children).indexOf(topChild);
     if (childIdx === -1) return null;
+    const charOffset =
+      sel.anchorNode === sheetEl ? 0 : getCharOffsetInElement(topChild, sel.anchorNode, sel.anchorOffset);
     return {
       childIdx,
-      charOffset: getCharOffsetInElement(topChild, sel.anchorNode, sel.anchorOffset),
+      charOffset,
     };
   };
 
@@ -1386,12 +1729,14 @@ export function ReportPreview({
       return true;
     };
 
+    const FIT_TOLERANCE_PX = 2;
+
     try {
       // Pass 1: Forward overflow cascade
       for (let i = Math.max(0, startSheetIdx); i < liveList.length; i++) {
         const sheet = liveList[i];
         let guard = 0;
-        while (sheet.scrollHeight > sheet.clientHeight + 2 && guard < 120) {
+        while (sheet.scrollHeight > sheet.clientHeight + FIT_TOLERANCE_PX && guard < 120) {
           guard += 1;
           const tail = sheet.lastElementChild;
           if (!tail) break;
@@ -1402,7 +1747,7 @@ export function ReportPreview({
             if (isPlainParagraph(tail) && !isBlankPlainParagraph(tail)) {
               const didSplit = splitOverflowingTail(sheet, i, tail, tailIdx);
               if (didSplit) {
-                if (sheet.scrollHeight <= sheet.clientHeight + 2) break;
+                if (sheet.scrollHeight <= sheet.clientHeight + FIT_TOLERANCE_PX) break;
                 continue;
               }
             }
@@ -1452,7 +1797,7 @@ export function ReportPreview({
           const wasDestCursor = cursor && cursor.sheetIdx === i + 1;
           const wasFirstCursor = wasDestCursor && cursor.childIdx === 0;
           sheet.appendChild(nextFirst);
-          if (sheet.scrollHeight <= sheet.clientHeight + 1) {
+          if (sheet.scrollHeight <= sheet.clientHeight + FIT_TOLERANCE_PX) {
             nextFirst.removeAttribute('data-pull');
             nextFirst.removeAttribute('data-auto-break');
             contentMoved = true;
@@ -1514,7 +1859,7 @@ export function ReportPreview({
       .map((s) => `${s.id}:${(s.blocks || []).length}`)
       .join('|');
     hydratedSigRef.current = `${synced.title}__${synced.generatedAt || 'init'}__${hydrateNonce}__${nextChapterSig}`;
-    onUpdateReport(synced);
+    scheduleStateSync(synced);
 
     if (cursor && contentMoved) {
       const targetSheetEl = liveList[Math.min(Math.max(0, cursor.sheetIdx), liveList.length - 1)];
@@ -1574,9 +1919,9 @@ export function ReportPreview({
         return; // Let browser handle Enter inside code/table/list, then handleSheetInput reflows
       }
 
-      const topChild = getTopLevelChildInSheet(sheetEl, sel.anchorNode);
+      const topChild = getTopLevelChildInSheet(sheetEl, sel.anchorNode, sel.anchorOffset);
       if (!topChild) return;
-      const isHeading = ['H2', 'H3', 'H4'].includes(topChild.tagName);
+      const isHeading = isHeadingBlock(topChild);
       if (!isPlainParagraph(topChild) && !isHeading) return;
 
       const orderedEls = getOrderedSheetBodyEls();
@@ -1663,12 +2008,15 @@ export function ReportPreview({
       const sheetEl = sheetBodyRefs.current[sheetId];
       if (!sel || !sel.isCollapsed || sel.rangeCount === 0 || !sheetEl) return;
 
-      const topChild = getTopLevelChildInSheet(sheetEl, sel.anchorNode);
+      const topChild = getTopLevelChildInSheet(sheetEl, sel.anchorNode, sel.anchorOffset);
       if (!topChild) return;
 
-      // Only intercept Backspace when caret is at offset 0 of a plain paragraph
-      if (!isPlainParagraph(topChild)) return;
-      const offsetInTop = getCharOffsetInElement(topChild, sel.anchorNode, sel.anchorOffset);
+      const isTopPlain = isPlainParagraph(topChild);
+      const isTopHeading = isHeadingBlock(topChild);
+      if (!isTopPlain && !isTopHeading) return;
+
+      const offsetInTop =
+        sel.anchorNode === sheetEl ? 0 : getCharOffsetInElement(topChild, sel.anchorNode, sel.anchorOffset);
       if (offsetInTop !== 0) return;
 
       const orderedEls = getOrderedSheetBodyEls();
@@ -1677,34 +2025,66 @@ export function ReportPreview({
 
       const prevBlock = topChild.previousElementSibling;
 
-      // Case 1: Merge/delete with previous block on the SAME sheet (exact 1-line inverse of Enter!)
-      if (prevBlock && isPlainParagraph(prevBlock)) {
-        e.preventDefault();
-        const prevIdx = Array.from(sheetEl.children).indexOf(prevBlock);
-        let cursorState;
+      // Case 1: Previous block exists on the SAME sheet
+      if (prevBlock) {
+        if (isTopPlain && isPlainParagraph(prevBlock)) {
+          e.preventDefault();
+          const prevIdx = Array.from(sheetEl.children).indexOf(prevBlock);
+          let cursorState;
 
-        if (isBlankPlainParagraph(prevBlock)) {
-          prevBlock.remove();
-          cursorState = { sheetIdx, childIdx: prevIdx, charOffset: 0 };
-        } else if (isBlankPlainParagraph(topChild)) {
-          const endOff = (prevBlock.textContent || '').replace(/\u200B/g, '').length;
-          topChild.remove();
-          cursorState = { sheetIdx, childIdx: prevIdx, charOffset: endOff };
-        } else {
-          const joinOff = (prevBlock.textContent || '').replace(/\u200B/g, '').length;
-          while (topChild.firstChild) {
-            prevBlock.appendChild(topChild.firstChild);
+          if (isBlankPlainParagraph(prevBlock)) {
+            prevBlock.remove();
+            cursorState = { sheetIdx, childIdx: prevIdx, charOffset: 0 };
+          } else if (isBlankPlainParagraph(topChild)) {
+            const endOff = (prevBlock.textContent || '').replace(/\u200B/g, '').length;
+            topChild.remove();
+            cursorState = { sheetIdx, childIdx: prevIdx, charOffset: endOff };
+          } else {
+            const joinOff = (prevBlock.textContent || '').replace(/\u200B/g, '').length;
+            while (topChild.firstChild) {
+              prevBlock.appendChild(topChild.firstChild);
+            }
+            topChild.remove();
+            cursorState = { sheetIdx, childIdx: prevIdx, charOffset: joinOff };
           }
-          topChild.remove();
-          cursorState = { sheetIdx, childIdx: prevIdx, charOffset: joinOff };
+
+          setCaretAtCharOffset(sheetEl.children[cursorState.childIdx] || sheetEl, cursorState.charOffset);
+          reflowLiveDom(sheetIdx, cursorState);
+          return;
         }
 
-        setCaretAtCharOffset(sheetEl.children[cursorState.childIdx] || sheetEl, cursorState.charOffset);
-        reflowLiveDom(sheetIdx, cursorState);
+        // Blank paragraph right after a heading, figure, table, or code block on the same page
+        if (isTopPlain && isBlankPlainParagraph(topChild)) {
+          e.preventDefault();
+          const prevIdx = Array.from(sheetEl.children).indexOf(prevBlock);
+          topChild.remove();
+          const cursorState = isHeadingBlock(prevBlock)
+            ? {
+                sheetIdx,
+                childIdx: prevIdx,
+                charOffset: (prevBlock.textContent || '').replace(/\u200B/g, '').length,
+              }
+            : { sheetIdx, childIdx: Math.min(prevIdx, sheetEl.children.length - 1), charOffset: 0 };
+          const target = sheetEl.children[cursorState.childIdx] || sheetEl;
+          setCaretAtCharOffset(target, cursorState.charOffset);
+          reflowLiveDom(sheetIdx, cursorState);
+          return;
+        }
+
+        // Heading right after a blank paragraph on the same page: delete the blank paragraph to pull heading up
+        if (isTopHeading && isBlankPlainParagraph(prevBlock)) {
+          e.preventDefault();
+          const prevIdx = Array.from(sheetEl.children).indexOf(prevBlock);
+          prevBlock.remove();
+          const cursorState = { sheetIdx, childIdx: prevIdx, charOffset: 0 };
+          setCaretAtCharOffset(topChild, 0);
+          reflowLiveDom(sheetIdx, cursorState);
+          return;
+        }
         return;
       }
 
-      // Case 2: At start of FIRST block on a sheet (sheetIdx > 0)
+      // Case 2: At start of FIRST block on a sheet (sheetIdx > 0) — pull back to previous sheet cleanly
       if (!prevBlock && sheetIdx > 0) {
         e.preventDefault();
         const prevSheet = orderedEls[sheetIdx - 1];
@@ -1718,7 +2098,7 @@ export function ReportPreview({
         const prevLastIdx = prevSheet.children.length - 1;
         let cursorState;
 
-        if (isBlankPlainParagraph(topChild)) {
+        if (isTopPlain && isBlankPlainParagraph(topChild)) {
           const endOff = isBlankPlainParagraph(prevLast)
             ? 0
             : (prevLast.textContent || '').replace(/\u200B/g, '').length;
@@ -1726,10 +2106,9 @@ export function ReportPreview({
           cursorState = { sheetIdx: sheetIdx - 1, childIdx: prevLastIdx, charOffset: endOff };
         } else if (isBlankPlainParagraph(prevLast)) {
           prevLast.remove();
-          cursorState = { sheetIdx: sheetIdx - 1, childIdx: Math.max(0, prevLastIdx), charOffset: 0 };
-          // Move topChild's reflow cleanly starting from prevSheet
           prevSheet.appendChild(topChild);
-        } else if (isPlainParagraph(prevLast)) {
+          cursorState = { sheetIdx: sheetIdx - 1, childIdx: Math.max(0, prevLastIdx), charOffset: 0 };
+        } else if (isTopPlain && isPlainParagraph(prevLast)) {
           const joinOff = (prevLast.textContent || '').replace(/\u200B/g, '').length;
           const prevText = (prevLast.textContent || '').replace(/\u200B/g, '');
           const curText = (topChild.textContent || '').replace(/\u200B/g, '');
@@ -1754,7 +2133,7 @@ export function ReportPreview({
           }
           topChild.remove();
         } else {
-          // Previous block is heading/figure/table/code: just dissolve break and let reflow pull up
+          // Heading / block after heading, figure, table, or code: dissolve break & reflow back up
           cursorState = { sheetIdx, childIdx: 0, charOffset: 0 };
         }
 
@@ -1763,6 +2142,82 @@ export function ReportPreview({
           const targetEl = prevSheet.children[cursorState.childIdx] || prevSheet.lastElementChild || prevSheet;
           prevSheet.focus?.({ preventScroll: true });
           setCaretAtCharOffset(targetEl, cursorState.charOffset);
+        }
+      }
+      return;
+    }
+
+    // Forward Delete at end of a plain paragraph: pull/merge next block or next sheet smoothly
+    if (e.key === 'Delete') {
+      const sel = window.getSelection();
+      const sheetEl = sheetBodyRefs.current[sheetId];
+      if (!sel || !sel.isCollapsed || sel.rangeCount === 0 || !sheetEl) return;
+
+      const topChild = getTopLevelChildInSheet(sheetEl, sel.anchorNode, sel.anchorOffset);
+      if (!topChild || !isPlainParagraph(topChild)) return;
+
+      const totalLen = (topChild.textContent || '').replace(/\u200B/g, '').length;
+      const offsetInTop =
+        sel.anchorNode === sheetEl ? 0 : getCharOffsetInElement(topChild, sel.anchorNode, sel.anchorOffset);
+      if (offsetInTop < totalLen && !isBlankPlainParagraph(topChild)) return;
+
+      const orderedEls = getOrderedSheetBodyEls();
+      const sheetIdx = orderedEls.indexOf(sheetEl);
+      if (sheetIdx === -1) return;
+
+      const nextBlock = topChild.nextElementSibling;
+      if (nextBlock && isPlainParagraph(nextBlock)) {
+        e.preventDefault();
+        const curIdx = Array.from(sheetEl.children).indexOf(topChild);
+        if (isBlankPlainParagraph(topChild)) {
+          topChild.remove();
+          setCaretAtCharOffset(nextBlock, 0);
+          reflowLiveDom(sheetIdx, { sheetIdx, childIdx: curIdx, charOffset: 0 });
+        } else if (isBlankPlainParagraph(nextBlock)) {
+          nextBlock.remove();
+          reflowLiveDom(sheetIdx, { sheetIdx, childIdx: curIdx, charOffset: totalLen });
+        } else {
+          while (nextBlock.firstChild) {
+            topChild.appendChild(nextBlock.firstChild);
+          }
+          nextBlock.remove();
+          setCaretAtCharOffset(topChild, totalLen);
+          reflowLiveDom(sheetIdx, { sheetIdx, childIdx: curIdx, charOffset: totalLen });
+        }
+        return;
+      }
+
+      if (!nextBlock && sheetIdx < orderedEls.length - 1) {
+        const nextSheet = orderedEls[sheetIdx + 1];
+        const nextFirst = nextSheet?.firstElementChild;
+        if (!nextSheet || !nextFirst) return;
+        e.preventDefault();
+        nextSheet.setAttribute('data-explicit-break', 'false');
+        nextFirst.removeAttribute('data-pull');
+        const curIdx = Array.from(sheetEl.children).indexOf(topChild);
+        if (isBlankPlainParagraph(topChild)) {
+          topChild.remove();
+          reflowLiveDom(sheetIdx, { sheetIdx: sheetIdx + 1, childIdx: 0, charOffset: 0 });
+        } else if (isPlainParagraph(nextFirst)) {
+          const prevText = (topChild.textContent || '').replace(/\u200B/g, '');
+          const nextText = (nextFirst.textContent || '').replace(/\u200B/g, '');
+          const needsSpace =
+            prevText.length > 0 &&
+            nextText.length > 0 &&
+            !/\s$/.test(prevText) &&
+            !/^\s/.test(nextText) &&
+            nextFirst.getAttribute('data-continuation') === 'true';
+          if (isSplittablePlainParagraph(topChild) && isSplittablePlainParagraph(nextFirst)) {
+            topChild.textContent = prevText + (needsSpace ? ' ' : '') + nextText;
+          } else {
+            while (nextFirst.firstChild) topChild.appendChild(nextFirst.firstChild);
+          }
+          nextFirst.remove();
+          reflowLiveDom(sheetIdx, {
+            sheetIdx,
+            childIdx: curIdx,
+            charOffset: totalLen,
+          });
         }
       }
     }
@@ -1778,11 +2233,49 @@ export function ReportPreview({
     if (sheetIdx === -1) return;
 
     reflowLiveDom(sheetIdx, null);
+    cancelPendingSync();
+    onUpdateReport(buildSyncedReport());
   };
 
   const handleSheetClick = (e, sheetId) => {
     activeSheetIdRef.current = sheetId;
     if (!isEditMode) return;
+    if (formatPainterActive && formatPainterStyleRef.current) {
+      const fp = formatPainterStyleRef.current;
+      const sel = window.getSelection();
+      const targetPara = (e.target.nodeType === 1 ? e.target : e.target.parentElement)?.closest?.(
+        'p, h2, h3, h4, li'
+      );
+      if (sel && !sel.isCollapsed && sel.toString().trim()) {
+        try {
+          const span = document.createElement('span');
+          if (fp.fontFamily) span.style.fontFamily = fp.fontFamily;
+          if (fp.fontSize) span.style.fontSize = fp.fontSize;
+          if (fp.fontWeight) span.style.fontWeight = fp.fontWeight;
+          if (fp.fontStyle) span.style.fontStyle = fp.fontStyle;
+          if (fp.color) span.style.color = fp.color;
+          if (fp.backgroundColor && fp.backgroundColor !== 'rgba(0, 0, 0, 0)') {
+            span.style.backgroundColor = fp.backgroundColor;
+          }
+          const range = sel.getRangeAt(0);
+          const frag = range.extractContents();
+          span.appendChild(frag);
+          range.insertNode(span);
+        } catch {
+          // ignore invalid range
+        }
+      } else if (targetPara) {
+        if (fp.fontFamily) targetPara.style.fontFamily = fp.fontFamily;
+        if (fp.fontSize) targetPara.style.fontSize = fp.fontSize;
+        if (fp.fontWeight) targetPara.style.fontWeight = fp.fontWeight;
+        if (fp.fontStyle) targetPara.style.fontStyle = fp.fontStyle;
+        if (fp.color) targetPara.style.color = fp.color;
+      }
+      setFormatPainterActive(false);
+      formatPainterStyleRef.current = null;
+      scheduleStateSync(buildSyncedReport());
+      showTransientNotice('Formatting applied.', 1800);
+    }
     const sheetEl = sheetBodyRefs.current[sheetId];
     const figBox = e.target.closest?.(
       '[data-role="diagram"], [data-role="screenshot"], [data-role="table"], [data-role="code"]'
@@ -1796,10 +2289,10 @@ export function ReportPreview({
     if (figBox && sheetEl?.contains(figBox) && !clickedCaption) {
       if (selectedFigureEl && selectedFigureEl !== figBox) {
         const prevRing = selectedFigureEl.querySelector('.word-media-frame') || selectedFigureEl;
-        prevRing.classList.remove('ring-2', 'ring-[#F97316]');
+        prevRing.classList.remove('ring-2', 'ring-[#F97316]', 'ring-[#2B579A]');
       }
       const nextRing = figBox.querySelector('.word-media-frame') || figBox;
-      nextRing.classList.add('ring-2', 'ring-[#F97316]');
+      nextRing.classList.add('ring-2', 'ring-[#2B579A]');
       setSelectedFigureEl(figBox);
       const role = figBox.getAttribute('data-role') || 'diagram';
       setSelectedBlockKind(role);
@@ -1815,7 +2308,7 @@ export function ReportPreview({
     } else {
       if (selectedFigureEl) {
         const prevRing = selectedFigureEl.querySelector('.word-media-frame') || selectedFigureEl;
-        prevRing.classList.remove('ring-2', 'ring-[#F97316]');
+        prevRing.classList.remove('ring-2', 'ring-[#F97316]', 'ring-[#2B579A]');
         setSelectedFigureEl(null);
         setSelectedBlockKind('');
         selectedDiagramKeyRef.current = '';
@@ -2095,13 +2588,405 @@ export function ReportPreview({
       nextEl.setAttribute('data-role', 'subsection');
       nextEl.style.cssText =
         "font-family:'Times New Roman',Times,serif;font-size:12pt;font-weight:700;text-align:left;margin:8pt 0 5pt 0;";
+    } else if (preset === 'nospacing') {
+      nextEl.style.cssText =
+        "font-family:'Times New Roman',Times,serif;font-size:11pt;line-height:1.0;text-align:left;margin:0;";
+    } else if (preset === 'quote') {
+      nextEl.style.cssText =
+        "font-family:'Times New Roman',Times,serif;font-size:11.5pt;font-style:italic;line-height:1.45;text-align:justify;border-left:3px solid #2B579A;padding-left:10pt;color:#475569;margin:6pt 12pt;";
     } else {
       nextEl.style.cssText =
         "font-family:'Times New Roman',Times,serif;font-size:12pt;line-height:1.5;text-align:justify;margin:0 0 8pt 0;";
     }
     el.replaceWith(nextEl);
+    const sheetEl = nextEl.closest?.('.a4-sheet-body');
+    if (sheetEl) {
+      const sIdx = getOrderedSheetBodyEls().indexOf(sheetEl);
+      if (sIdx !== -1) {
+        reflowLiveDom(sIdx, { sheetIdx: sIdx, childIdx: Array.from(sheetEl.children).indexOf(nextEl), charOffset: 0 });
+        return;
+      }
+    }
     const synced = buildSyncedReport();
     commitChaptersAndMaybeReflow(synced, false);
+  };
+
+  const handleSetHighlight = (color) => {
+    setHighlightColor(color);
+    restoreSavedSelection();
+    try {
+      document.execCommand('styleWithCSS', false, true);
+      document.execCommand('hiliteColor', false, color === 'transparent' ? 'inherit' : color);
+    } catch {
+      document.execCommand('backColor', false, color);
+    }
+    scheduleStateSync(buildSyncedReport());
+  };
+
+  const handleSetTextColor = (color) => {
+    setTextColor(color);
+    restoreSavedSelection();
+    try {
+      document.execCommand('styleWithCSS', false, true);
+      document.execCommand('foreColor', false, color);
+    } catch {
+      // ignore
+    }
+    scheduleStateSync(buildSyncedReport());
+  };
+
+  const handleToggleFormatPainter = () => {
+    if (formatPainterActive) {
+      setFormatPainterActive(false);
+      formatPainterStyleRef.current = null;
+      return;
+    }
+    restoreSavedSelection();
+    const sel = window.getSelection();
+    const el =
+      (sel?.anchorNode?.nodeType === 1 ? sel.anchorNode : sel?.anchorNode?.parentElement) ||
+      lastActiveParagraphRef.current;
+    if (!el) return;
+    const cs = window.getComputedStyle(el);
+    formatPainterStyleRef.current = {
+      fontFamily: cs.fontFamily,
+      fontSize: el.style?.fontSize || cs.fontSize,
+      fontWeight: cs.fontWeight,
+      fontStyle: cs.fontStyle,
+      color: cs.color,
+      backgroundColor: cs.backgroundColor,
+    };
+    setFormatPainterActive(true);
+    showTransientNotice('Format Painter active — select or click text to apply style.', 3500);
+  };
+
+  const handlePaste = async (e) => {
+    e.preventDefault();
+    restoreSavedSelection();
+    let text = '';
+    try {
+      if (navigator.clipboard?.readText) {
+        text = await navigator.clipboard.readText();
+      }
+    } catch {
+      // permission denied in browser — fall back to execCommand / hint
+    }
+    if (text) {
+      document.execCommand('insertText', false, text);
+      const sheetEl = findActiveSheetEl();
+      if (sheetEl) {
+        const sIdx = getOrderedSheetBodyEls().indexOf(sheetEl);
+        if (sIdx !== -1) reflowLiveDom(sIdx, getLiveCursorInfo(sheetEl) ? { sheetIdx: sIdx, ...getLiveCursorInfo(sheetEl) } : null);
+      }
+      return;
+    }
+    try {
+      const ok = document.execCommand('paste');
+      if (!ok) showTransientNotice('Press Ctrl+V to paste (clipboard access blocked by browser).', 3200);
+    } catch {
+      showTransientNotice('Press Ctrl+V to paste (clipboard access blocked by browser).', 3200);
+    }
+  };
+
+  const handleSetShading = (color) => {
+    const el = getCursorParagraphEl();
+    if (!el) return;
+    el.style.backgroundColor = color === 'transparent' ? '' : color;
+    el.style.padding = color === 'transparent' ? '' : '3pt 5pt';
+    scheduleStateSync(buildSyncedReport());
+  };
+
+  const handleSetParaBorder = (mode) => {
+    const el = getCursorParagraphEl();
+    if (!el) return;
+    if (mode === 'bottom') {
+      el.style.border = '';
+      el.style.borderBottom = '1px solid #334155';
+      el.style.padding = '0 0 3pt 0';
+    } else if (mode === 'box') {
+      el.style.border = '1px solid #475569';
+      el.style.padding = '6pt 8pt';
+    } else {
+      el.style.border = '';
+      el.style.borderBottom = '';
+      el.style.padding = '';
+    }
+    scheduleStateSync(buildSyncedReport());
+  };
+
+  const handleSortSelection = () => {
+    restoreSavedSelection();
+    const sel = window.getSelection();
+    const listEl = (sel?.anchorNode?.nodeType === 1 ? sel.anchorNode : sel?.anchorNode?.parentElement)?.closest?.('ul, ol');
+    if (listEl) {
+      const items = Array.from(listEl.querySelectorAll('li'));
+      items.sort((a, b) => (a.textContent || '').localeCompare(b.textContent || ''));
+      items.forEach((li) => listEl.appendChild(li));
+      scheduleStateSync(buildSyncedReport());
+      showTransientNotice('Sorted list items A → Z.', 2000);
+      return;
+    }
+    if (sel && !sel.isCollapsed && sel.toString().includes('\n')) {
+      const sorted = sel
+        .toString()
+        .split('\n')
+        .sort((a, b) => a.localeCompare(b))
+        .join('\n');
+      document.execCommand('insertText', false, sorted);
+      scheduleStateSync(buildSyncedReport());
+      showTransientNotice('Sorted selected lines A → Z.', 2000);
+      return;
+    }
+    showTransientNotice('Select a list or multiple lines to sort A → Z.', 2500);
+  };
+
+  const handleSelectAll = () => {
+    const sheetEl = findActiveSheetEl();
+    if (!sheetEl) return;
+    const range = document.createRange();
+    range.selectNodeContents(sheetEl);
+    const sel = window.getSelection();
+    if (sel) {
+      sel.removeAllRanges();
+      sel.addRange(range);
+      savedSelRangeRef.current = range.cloneRange();
+    }
+  };
+
+  const handleInsertBlankPage = () => {
+    const sheetEl = findActiveSheetEl();
+    if (!sheetEl) return;
+    const orderedEls = getOrderedSheetBodyEls();
+    const sheetIdx = orderedEls.indexOf(sheetEl);
+    if (sheetIdx === -1) return;
+    const blankSheet = document.createElement('div');
+    blankSheet.setAttribute('data-explicit-break', 'true');
+    const freshP = document.createElement('p');
+    freshP.innerHTML = '<br />';
+    freshP.style.cssText =
+      "font-family:'Times New Roman',Times,serif;font-size:12pt;line-height:1.5;text-align:justify;margin:0 0 8pt 0;";
+    blankSheet.appendChild(freshP);
+    pendingFocusRef.current = { sheetIdx: sheetIdx + 1, childIdx: 0, atEnd: false };
+    const nextList = [
+      ...orderedEls.slice(0, sheetIdx + 1),
+      blankSheet,
+      ...orderedEls.slice(sheetIdx + 1),
+    ];
+    commitChaptersAndMaybeReflow(buildSyncedReportFromDomList(nextList), true);
+  };
+
+  const handleInsertTableSize = (rows, cols) => {
+    const sheetEl = findActiveSheetEl();
+    if (!sheetEl) return;
+    const sel = window.getSelection();
+    const anchorChild =
+      sel && sel.rangeCount > 0 && sheetEl.contains(sel.anchorNode)
+        ? getTopLevelChildInSheet(sheetEl, sel.anchorNode)
+        : null;
+    const tblBox = document.createElement('div');
+    tblBox.setAttribute('data-role', 'table');
+    tblBox.setAttribute('data-table-key', `tbl-${Date.now()}`);
+    tblBox.style.cssText = 'margin:8pt 0;';
+    const ths = Array.from({ length: cols })
+      .map(
+        (_, i) =>
+          `<th style="border:1px solid #475569;padding:4pt 6pt;background:#f1f5f9;text-align:left;font-weight:700;">Column ${
+            i + 1
+          }</th>`
+      )
+      .join('');
+    const bodyRows = Array.from({ length: Math.max(1, rows - 1) })
+      .map(
+        (_, r) =>
+          `<tr>${Array.from({ length: cols })
+            .map(
+              () =>
+                `<td style="border:1px solid #475569;padding:4pt 6pt;">Item ${r + 1}</td>`
+            )
+            .join('')}</tr>`
+      )
+      .join('');
+    tblBox.innerHTML = `<p data-table-caption="true" style="font-family:'Times New Roman',Times,serif;font-size:10.5pt;font-weight:700;text-align:center;margin:2pt 0 5pt 0;">Table: Project Summary</p><table style="width:100%;border-collapse:collapse;font-family:'Times New Roman',Times,serif;font-size:9.5pt;line-height:1.15;"><thead><tr>${ths}</tr></thead><tbody>${bodyRows}</tbody></table>`;
+    if (anchorChild) anchorChild.after(tblBox);
+    else sheetEl.appendChild(tblBox);
+    const orderedEls = getOrderedSheetBodyEls();
+    const sIdx = orderedEls.indexOf(sheetEl);
+    if (sIdx !== -1 && overflowTailToNextSheet(sheetEl, sIdx, orderedEls, -1)) return;
+    commitChaptersAndMaybeReflow(buildSyncedReportFromDomList(orderedEls), true);
+  };
+
+  const handleInsertTextBox = () => {
+    const sheetEl = findActiveSheetEl();
+    if (!sheetEl) return;
+    const anchor = getCursorParagraphEl() || sheetEl.lastElementChild;
+    const box = document.createElement('p');
+    box.style.cssText =
+      "font-family:'Times New Roman',Times,serif;font-size:11.5pt;line-height:1.45;text-align:left;border:1.5px solid #2B579A;background-color:#f8fafc;padding:8pt 10pt;margin:8pt 0;";
+    box.textContent = 'Key Note / Callout: Type your highlighted summary here.';
+    if (anchor && sheetEl.contains(anchor)) anchor.after(box);
+    else sheetEl.appendChild(box);
+    const orderedEls = getOrderedSheetBodyEls();
+    const sIdx = orderedEls.indexOf(sheetEl);
+    if (sIdx !== -1) reflowLiveDom(sIdx, { sheetIdx: sIdx, childIdx: Array.from(sheetEl.children).indexOf(box), charOffset: 0 });
+  };
+
+  const handleInsertDateTime = () => {
+    restoreSavedSelection();
+    const formatted = new Date().toLocaleDateString('en-IN', {
+      day: '2-digit',
+      month: 'long',
+      year: 'numeric',
+    });
+    document.execCommand('insertText', false, formatted);
+    scheduleStateSync(buildSyncedReport());
+  };
+
+  const handleInsertSymbol = (sym) => {
+    restoreSavedSelection();
+    document.execCommand('insertText', false, sym);
+    scheduleStateSync(buildSyncedReport());
+  };
+
+  const handleSetDocTheme = (id, accent) => {
+    setDocThemeId(id);
+    getOrderedSheetBodyEls().forEach((el) => {
+      el.querySelectorAll('h2[data-role="chapter"], h3[data-role="section"], h4[data-role="subsection"]').forEach((h) => {
+        h.style.color = accent;
+      });
+    });
+    scheduleStateSync(buildSyncedReport());
+    showTransientNotice(`Applied ${id} heading theme.`, 2000);
+  };
+
+  const handleUpdateToc = () => {
+    cancelPendingSync();
+    tocDirtyRef.current = false;
+    const synced = buildSyncedReport();
+    delete synced.customTocRows;
+    delete synced.tocTitle;
+    setTocRevision((n) => n + 1);
+    commitChaptersAndMaybeReflow(synced, true);
+    showTransientNotice('Table of Contents auto-updated from chapters.', 2400);
+  };
+
+  const handleUpdateLof = () => {
+    cancelPendingSync();
+    lofDirtyRef.current = false;
+    const synced = buildSyncedReport();
+    delete synced.customLofRows;
+    delete synced.lofTitle;
+    setLofRevision((n) => n + 1);
+    commitChaptersAndMaybeReflow(synced, true);
+    showTransientNotice('List of Figures auto-updated from report.', 2400);
+  };
+
+  const handleAddTocRow = (level = 1) => {
+    tocDirtyRef.current = true;
+    const synced = buildSyncedReport();
+    const curRows = Array.isArray(synced.customTocRows)
+      ? [...synced.customTocRows]
+      : sheets
+          .filter((s) => s.kind === 'toc' || s.kind === 'toc-cont')
+          .flatMap((s) => s.tocRows || [])
+          .map((r) => ({ ...r }));
+    curRows.push({ text: level === 0 ? 'NEW CHAPTER' : 'New Section', page: 1, level });
+    setTocRevision((n) => n + 1);
+    commitChaptersAndMaybeReflow({ ...synced, customTocRows: curRows }, false);
+  };
+
+  const handleDeleteTocRow = (globalIdx) => {
+    tocDirtyRef.current = true;
+    const synced = buildSyncedReport();
+    const curRows = Array.isArray(synced.customTocRows)
+      ? [...synced.customTocRows]
+      : sheets
+          .filter((s) => s.kind === 'toc' || s.kind === 'toc-cont')
+          .flatMap((s) => s.tocRows || [])
+          .map((r) => ({ ...r }));
+    if (curRows.length <= 1) return;
+    curRows.splice(globalIdx, 1);
+    setTocRevision((n) => n + 1);
+    commitChaptersAndMaybeReflow({ ...synced, customTocRows: curRows }, false);
+  };
+
+  const handleAddLofRow = () => {
+    lofDirtyRef.current = true;
+    const synced = buildSyncedReport();
+    const curRows = Array.isArray(synced.customLofRows)
+      ? synced.customLofRows.map((r) => [...r])
+      : (sheets.find((s) => s.kind === 'lof')?.lofRows || []).map((r) => [...r]);
+    curRows.push([String(curRows.length + 1), 'New Figure / Table Title', '1']);
+    setLofRevision((n) => n + 1);
+    commitChaptersAndMaybeReflow({ ...synced, customLofRows: curRows }, false);
+  };
+
+  const handleDeleteLofRow = (rowIdx) => {
+    lofDirtyRef.current = true;
+    const synced = buildSyncedReport();
+    const curRows = Array.isArray(synced.customLofRows)
+      ? synced.customLofRows.map((r) => [...r])
+      : (sheets.find((s) => s.kind === 'lof')?.lofRows || []).map((r) => [...r]);
+    if (curRows.length <= 1) return;
+    curRows.splice(rowIdx, 1);
+    setLofRevision((n) => n + 1);
+    commitChaptersAndMaybeReflow({ ...synced, customLofRows: curRows }, false);
+  };
+
+  const handleInsertCitation = () => {
+    restoreSavedSelection();
+    let maxRef = 0;
+    getOrderedSheetBodyEls().forEach((el) => {
+      const matches = (el.textContent || '').match(/\[(\d+)\]/g) || [];
+      matches.forEach((m) => {
+        const n = parseInt(m.replace(/\D/g, ''), 10);
+        if (n > maxRef) maxRef = n;
+      });
+    });
+    document.execCommand('insertText', false, ` [${maxRef + 1}]`);
+    scheduleStateSync(buildSyncedReport());
+  };
+
+  const handleInsertCaption = () => {
+    if (selectedFigureEl) {
+      let cap = selectedFigureEl.querySelector('.a4-caption, [data-table-caption="true"]');
+      if (!cap) {
+        cap = document.createElement('p');
+        cap.className = 'a4-caption';
+        cap.setAttribute('contenteditable', 'true');
+        cap.textContent = 'Fig: Caption text';
+        selectedFigureEl.appendChild(cap);
+      }
+      cap.focus?.();
+      return;
+    }
+    const sheetEl = findActiveSheetEl();
+    if (!sheetEl) return;
+    const anchor = getCursorParagraphEl() || sheetEl.lastElementChild;
+    const cap = document.createElement('p');
+    cap.className = 'a4-caption';
+    cap.textContent = 'Fig: Enter figure caption here';
+    if (anchor && sheetEl.contains(anchor)) anchor.after(cap);
+    else sheetEl.appendChild(cap);
+    scheduleStateSync(buildSyncedReport());
+  };
+
+  const handleFindNext = () => {
+    if (!findQuery) return;
+    const found = window.find(findQuery, false, false, true);
+    if (!found) {
+      showTransientNotice(`No occurrences of "${findQuery}" found.`, 2500);
+    }
+  };
+
+  const handleInsertComment = () => {
+    const note = window.prompt('Enter reviewer note / comment:');
+    if (!note || !note.trim()) return;
+    restoreSavedSelection();
+    const html = ` <span style="background-color:#fef08a;padding:0 3px;border-radius:2px;font-size:9.5pt;">[Note: ${escapeHtml(
+      note.trim()
+    )}]</span>`;
+    document.execCommand('insertHTML', false, html);
+    scheduleStateSync(buildSyncedReport());
   };
 
   const cycleTextCase = () => {
@@ -2740,972 +3625,310 @@ export function ReportPreview({
 
   return (
     <div className="space-y-3 animate-view-in">
-      {/* Sticky MS Word Ribbon */}
-      <div className="sticky top-2 z-30 bg-white/95 backdrop-blur-md border border-slate-200/90 rounded-2xl px-4 py-3 shadow-md space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-orange-50 text-[#F97316] flex items-center justify-center shrink-0">
-              <FileText className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-              <h3 className="font-display font-bold text-slate-900 text-sm sm:text-base truncate">
-                {report.title} — A4 Sheet View ({sheets.length} Pages)
-              </h3>
-              <p className="text-[11.5px] text-slate-500">
-                A4 Sheet: 21 cm × 29.7 cm (8.27 × 11.69 in • 2480 × 3508 px @ 300 DPI) • {wordCount.toLocaleString()} words •{' '}
-                {isEditMode
-                  ? 'Editing enabled — click any page, caption, table, or diagram; click Done to save'
-                  : 'Read-only preview — click Edit to modify any page'}
-              </p>
-            </div>
-          </div>
+      {/* Hidden picture file picker for Insert -> Picture */}
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={handleInsertImageFile}
+      />
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={handleToggleEditMode}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
-                isEditMode
-                  ? 'bg-emerald-600 text-white shadow-sm hover:bg-emerald-700'
-                  : 'bg-[#0B0B0F] text-white shadow-sm hover:bg-[#EA580C]'
-              }`}
-            >
-              {isEditMode ? (
-                <>
-                  <Check className="w-3.5 h-3.5" />
-                  <span>Done</span>
-                </>
-              ) : (
-                <>
-                  <Edit3 className="w-3.5 h-3.5 text-[#FB923C]" />
-                  <span>Edit</span>
-                </>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={handleOpenPdfModal}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border border-slate-200 bg-white text-slate-700 hover:border-orange-300 hover:text-[#EA580C] transition cursor-pointer"
-            >
-              <Eye className="w-3.5 h-3.5 text-[#F97316]" />
-              <span>Preview PDF</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleSave}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border border-slate-200 bg-white text-slate-700 hover:border-orange-300 hover:text-[#EA580C] transition cursor-pointer"
-            >
-              {savedNotice ? (
-                <Check className="w-3.5 h-3.5 text-emerald-600" />
-              ) : (
-                <Save className="w-3.5 h-3.5" />
-              )}
-              <span>{savedNotice ? 'Saved!' : 'Save'}</span>
-            </button>
-            <button
-              type="button"
-              disabled={exportingKind === 'docx'}
-              onClick={handleDocx}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 transition cursor-pointer"
-            >
-              <FileDown className="w-3.5 h-3.5 text-orange-400" />
-              <span>{exportingKind === 'docx' ? 'Exporting...' : 'Export .DOCX'}</span>
-            </button>
-            <button
-              type="button"
-              disabled={exportingKind === 'pdf'}
-              onClick={handlePdf}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-gradient-to-r from-[#FB923C] to-[#EA580C] text-white shadow-[0_6px_16px_-4px_rgba(249,115,22,0.55)] hover:brightness-105 disabled:opacity-60 transition cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>{exportingKind === 'pdf' ? 'Exporting PDF...' : 'Export .PDF'}</span>
-            </button>
-          </div>
-        </div>
+      {/* Classic Microsoft Word Blue Title Bar + Full Grouped White Ribbon */}
+      <WordRibbon
+        title={report.title}
+        pageCount={sheets.length}
+        wordCount={wordCount}
+        isEditMode={isEditMode}
+        ribbonTab={ribbonTab}
+        setRibbonTab={setRibbonTab}
+        savedNotice={savedNotice}
+        exportingKind={exportingKind}
+        fontFamily={fontFamily}
+        fontSize={fontSize}
+        lineSpacing={lineSpacing}
+        blockStyle={blockStyle}
+        textColor={textColor}
+        highlightColor={highlightColor}
+        activeFormats={activeFormats}
+        formatPainterActive={formatPainterActive}
+        dragMode={dragMode}
+        orientation={orientation}
+        marginsPreset={marginsPreset}
+        columnsCount={columnsCount}
+        pageBorderStyle={pageBorderStyle}
+        pageBorderColor={pageBorderColor}
+        pageColor={pageColor}
+        watermarkText={watermarkText}
+        runningHeader={runningHeader}
+        runningFooter={runningFooter}
+        pageNumPosition={pageNumPosition}
+        showFormattingMarks={showFormattingMarks}
+        showRuler={showRuler}
+        showNavPane={showNavPane}
+        spellCheckOn={spellCheckOn}
+        docThemeId={docThemeId}
+        zoom={zoom}
+        canUndoCleanup={canUndoCleanup}
+        findQuery={findQuery}
+        replaceQuery={replaceQuery}
+        replaceNotice={replaceNotice}
+        insideTableEl={insideTableEl}
+        selectedFigureEl={selectedFigureEl}
+        selectedBlockKind={selectedBlockKind}
+        selectedFigureScale={selectedFigureScale}
+        selectedFigureWrap={selectedFigureWrap}
+        selectedFigureCrop={selectedFigureCrop}
+        onToggleEditMode={handleToggleEditMode}
+        onSave={handleSave}
+        onPrint={handlePrint}
+        onOpenPdfModal={handleOpenPdfModal}
+        onExportDocx={handleDocx}
+        onExportPdf={handlePdf}
+        onExecFormat={execFormat}
+        onPaste={handlePaste}
+        onStylePatch={applyParagraphStyleAtCursor}
+        onBlockStyle={applyBlockStylePreset}
+        onCycleCase={cycleTextCase}
+        onToggleFormatPainter={handleToggleFormatPainter}
+        onSetHighlight={handleSetHighlight}
+        onSetTextColor={handleSetTextColor}
+        onSetShading={handleSetShading}
+        onSetParaBorder={handleSetParaBorder}
+        onSortSelection={handleSortSelection}
+        onToggleFormattingMarks={() => setShowFormattingMarks((v) => !v)}
+        onToggleDragMode={() => setDragMode((v) => !v)}
+        onRemoveExtraSpaces={handleRemoveExtraSpaces}
+        onUndoRemoveSpaces={handleUndoRemoveSpaces}
+        onSelectAll={handleSelectAll}
+        onInsertPageBreak={insertPageBreakAtCursor}
+        onInsertBlankPage={handleInsertBlankPage}
+        onInsertSectionBreak={insertSectionBreakAtCursor}
+        onInsertImage={() => imageInputRef.current?.click()}
+        onInsertTableSize={handleInsertTableSize}
+        onInsertTextBox={handleInsertTextBox}
+        onInsertDateTime={handleInsertDateTime}
+        onInsertSymbol={handleInsertSymbol}
+        onOpenHyperlink={openHyperlinkPopover}
+        onSetOrientation={setOrientation}
+        onSetMarginsPreset={setMarginsPreset}
+        onSetColumnsCount={setColumnsCount}
+        onSetPageBorderStyle={setPageBorderStyle}
+        onSetPageBorderColor={setPageBorderColor}
+        onSetPageColor={setPageColor}
+        onSetWatermarkText={setWatermarkText}
+        onSetRunningHeader={setRunningHeader}
+        onSetRunningFooter={setRunningFooter}
+        onSetPageNumPosition={setPageNumPosition}
+        onSetDocTheme={handleSetDocTheme}
+        onUpdateToc={handleUpdateToc}
+        onUpdateLof={handleUpdateLof}
+        onInsertCitation={handleInsertCitation}
+        onInsertCaption={handleInsertCaption}
+        onToggleSpellCheck={() => setSpellCheckOn((v) => !v)}
+        onOpenStats={() => setStatsOpen(true)}
+        onSetFindQuery={setFindQuery}
+        onSetReplaceQuery={setReplaceQuery}
+        onFindNext={handleFindNext}
+        onReplaceAll={handleReplaceAll}
+        onInsertComment={handleInsertComment}
+        onToggleNavPane={() => setShowNavPane((v) => !v)}
+        onToggleRuler={() => setShowRuler((v) => !v)}
+        onSetZoom={setZoom}
+        onAddTableRow={addTableRow}
+        onDeleteTableRow={deleteTableRow}
+        onAddTableColumn={addTableColumn}
+        onDeleteTableColumn={deleteTableColumn}
+        onMergeTableCellRight={mergeTableCellRight}
+        onSplitTableCell={splitTableCell}
+        onDeleteSelectedBlock={deleteSelectedBlock}
+        onMoveSelectedBlock={moveSelectedBlock}
+        onSetFigureWrap={setFigureWrap}
+        onSetFigureCrop={setFigureCrop}
+        onResizeSelectedFigure={resizeSelectedFigure}
+        onFitDiagramToPage={fitSelectedDiagramToPage}
+        onRestoreSelection={restoreSavedSelection}
+      />
 
-        {/* MS Word Ribbon Tab Strip */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-100">
-          {isEditMode ? (
-            <div className="flex items-center gap-1 text-xs">
-              {[
-                { id: 'home', label: 'Home' },
-                { id: 'insert', label: 'Insert' },
-                { id: 'layout', label: 'Page Layout' },
-                { id: 'review', label: 'Find & Review' },
-              ].map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => {
-                    setRibbonTab(t.id);
-                    if (t.id === 'review') setFindOpen(true);
-                  }}
-                  className={`px-3 py-1 rounded-lg font-semibold transition cursor-pointer ${
-                    ribbonTab === t.id
-                      ? 'bg-orange-50 text-[#EA580C] border border-orange-200'
-                      : 'text-slate-600 hover:bg-slate-100'
-                  }`}
-                >
-                  {t.label}
-                </button>
-              ))}
-
-              <button
-                type="button"
-                onClick={() => setDragMode((d) => !d)}
-                className={`ml-2 px-2.5 py-1 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 transition cursor-pointer ${
-                  dragMode
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-700 border-slate-200 hover:border-orange-300'
-                }`}
-                title="Enable dragging any paragraph or heading up/down across A4 pages"
-              >
-                <GripVertical className="w-3.5 h-3.5" />
-                <span>{dragMode ? 'Drag Paragraphs: ON' : 'Drag Paragraphs'}</span>
-              </button>
-            </div>
-          ) : (
-            <div className="text-xs text-slate-500 font-medium">
-              Read-only mode — click <strong className="text-slate-800">Edit</strong> to modify cover, certificate, front pages, text, tables, lists, or captions.
-            </div>
-          )}
-
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.1).toFixed(2))))}
-              className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 cursor-pointer"
-              title="Zoom Out"
-            >
-              <ZoomOut className="w-3.5 h-3.5" />
-            </button>
-            <span className="text-[11px] font-semibold text-slate-600 w-10 text-center">
-              {Math.round(zoom * 100)}%
-            </span>
-            <button
-              type="button"
-              onClick={() => setZoom((z) => Math.min(1.15, Number((z + 0.1).toFixed(2))))}
-              className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 cursor-pointer"
-              title="Zoom In"
-            >
-              <ZoomIn className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-
-        {/* Hidden Image File Picker */}
-        <input
-          ref={imageInputRef}
-          type="file"
-          accept="image/*"
-          className="hidden"
-          onChange={handleInsertImageFile}
-        />
-
-        {/* MS Word Active Tab Controls */}
-        {isEditMode && (
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
-          <div className="flex flex-wrap items-center gap-1">
-            {ribbonTab === 'home' && (
-              <>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    execFormat('undo');
-                  }}
-                  className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 cursor-pointer"
-                  title="Undo (Ctrl+Z)"
-                >
-                  <Undo2 className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    execFormat('redo');
-                  }}
-                  className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 cursor-pointer"
-                  title="Redo (Ctrl+Y)"
-                >
-                  <Redo2 className="w-3.5 h-3.5" />
-                </button>
-
-                <span className="h-4 w-px bg-slate-200 mx-1" />
-
-                <select
-                  value={blockStyle}
-                  onChange={(e) => applyBlockStylePreset(e.target.value)}
-                  className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-xs text-slate-700 font-medium"
-                  title="Heading / Paragraph Style"
-                >
-                  <option value="normal">Normal (12pt)</option>
-                  <option value="chapter">Chapter (16pt)</option>
-                  <option value="section">Section (14pt)</option>
-                  <option value="subsection">Sub-section (12pt Bold)</option>
-                </select>
-
-                <select
-                  value={fontFamily}
-                  onChange={(e) => applyParagraphStyleExt({ fontFamily: e.target.value })}
-                  className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-xs text-slate-700 max-w-[132px]"
-                  title="Font Family"
-                >
-                  <option value="'Times New Roman',Times,serif">Times New Roman</option>
-                  <option value="Arial,Helvetica,sans-serif">Arial</option>
-                  <option value="Calibri,sans-serif">Calibri</option>
-                  <option value="Georgia,serif">Georgia</option>
-                  <option value="'Courier New',monospace">Courier New</option>
-                </select>
-
-                <select
-                  value={fontSize}
-                  onChange={(e) => applyParagraphStyleAtCursor({ fontSize: Number(e.target.value) })}
-                  className="px-1.5 py-1 rounded-lg border border-slate-200 bg-white text-xs text-slate-700"
-                  title="Font Size at Cursor"
-                >
-                  {[10, 11, 12, 13, 14, 16].map((sz) => (
-                    <option key={sz} value={sz}>
-                      {sz} pt
-                    </option>
-                  ))}
-                </select>
-
-                <select
-                  value={lineSpacing}
-                  onChange={(e) => applyParagraphStyleAtCursor({ lineSpacing: Number(e.target.value) })}
-                  className="px-1.5 py-1 rounded-lg border border-slate-200 bg-white text-xs text-slate-700"
-                  title="Line Spacing at Cursor"
-                >
-                  {[1.0, 1.15, 1.5, 2.0].map((ls) => (
-                    <option key={ls} value={ls}>
-                      {ls}x
-                    </option>
-                  ))}
-                </select>
-
-                <span className="h-4 w-px bg-slate-200 mx-1" />
-
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    execFormat('bold');
-                  }}
-                  className="p-1.5 rounded-lg border border-slate-200 hover:bg-orange-50 hover:text-[#EA580C] text-slate-700 cursor-pointer"
-                  title="Bold (Ctrl+B)"
-                >
-                  <Bold className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    execFormat('italic');
-                  }}
-                  className="p-1.5 rounded-lg border border-slate-200 hover:bg-orange-50 hover:text-[#EA580C] text-slate-700 cursor-pointer"
-                  title="Italic (Ctrl+I)"
-                >
-                  <Italic className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    execFormat('underline');
-                  }}
-                  className="p-1.5 rounded-lg border border-slate-200 hover:bg-orange-50 hover:text-[#EA580C] text-slate-700 cursor-pointer"
-                  title="Underline (Ctrl+U)"
-                >
-                  <Underline className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    execFormat('strikeThrough');
-                  }}
-                  className="p-1.5 rounded-lg border border-slate-200 hover:bg-orange-50 hover:text-[#EA580C] text-slate-700 cursor-pointer"
-                  title="Strikethrough"
-                >
-                  <Strikethrough className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    execFormat('superscript');
-                  }}
-                  className="p-1.5 rounded-lg border border-slate-200 hover:bg-orange-50 hover:text-[#EA580C] text-slate-700 cursor-pointer"
-                  title="Superscript"
-                >
-                  <Superscript className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    execFormat('subscript');
-                  }}
-                  className="p-1.5 rounded-lg border border-slate-200 hover:bg-orange-50 hover:text-[#EA580C] text-slate-700 cursor-pointer"
-                  title="Subscript"
-                >
-                  <Subscript className="w-3.5 h-3.5" />
-                </button>
-
-                <label
-                  className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg border border-slate-200 bg-white cursor-pointer"
-                  title="Text Color"
-                >
-                  <Palette className="w-3.5 h-3.5 text-slate-600" />
-                  <input
-                    type="color"
-                    value={textColor}
-                    onChange={(e) => {
-                      setTextColor(e.target.value);
-                      execFormat('foreColor', e.target.value);
-                    }}
-                    className="w-4 h-4 p-0 border-0 cursor-pointer"
-                  />
-                </label>
-
-                <select
-                  value={highlightColor}
-                  onChange={(e) => {
-                    setHighlightColor(e.target.value);
-                    execFormat('hiliteColor', e.target.value);
-                  }}
-                  className="px-1.5 py-1 rounded-lg border border-slate-200 bg-white text-xs text-slate-700"
-                  title="Text Highlight"
-                >
-                  <option value="transparent">No Highlight</option>
-                  <option value="#fef08a">Yellow</option>
-                  <option value="#fed7aa">Orange</option>
-                  <option value="#bbf7d0">Green</option>
-                  <option value="#bfdbfe">Blue</option>
-                </select>
-
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    cycleTextCase();
-                  }}
-                  className="p-1.5 rounded-lg border border-slate-200 hover:bg-orange-50 hover:text-[#EA580C] text-slate-700 cursor-pointer"
-                  title="Change Case (UPPER / lower / Title)"
-                >
-                  <CaseSensitive className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    execFormat('removeFormat');
-                  }}
-                  className="p-1.5 rounded-lg border border-slate-200 hover:bg-orange-50 hover:text-[#EA580C] text-slate-700 cursor-pointer"
-                  title="Clear Formatting"
-                >
-                  <Eraser className="w-3.5 h-3.5" />
-                </button>
-
-                <span className="h-4 w-px bg-slate-200 mx-1" />
-
-                {[
-                  { id: 'left', icon: AlignLeft, title: 'Align Left' },
-                  { id: 'center', icon: AlignCenter, title: 'Center' },
-                  { id: 'right', icon: AlignRight, title: 'Align Right' },
-                  { id: 'justify', icon: AlignJustify, title: 'Justify' },
-                ].map((al) => {
-                  const Icon = al.icon;
-                  return (
-                    <button
-                      key={al.id}
-                      type="button"
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        applyParagraphStyleAtCursor({ align: al.id });
-                      }}
-                      className="p-1.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-orange-50 hover:text-[#EA580C] cursor-pointer"
-                      title={al.title}
-                    >
-                      <Icon className="w-3.5 h-3.5" />
-                    </button>
-                  );
-                })}
-
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    execFormat('insertUnorderedList');
-                  }}
-                  className="p-1.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-orange-50 hover:text-[#EA580C] cursor-pointer"
-                  title="Bullet List"
-                >
-                  <List className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    execFormat('insertOrderedList');
-                  }}
-                  className="p-1.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-orange-50 hover:text-[#EA580C] cursor-pointer"
-                  title="Numbered List"
-                >
-                  <ListOrdered className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    execFormat('outdent');
-                  }}
-                  className="p-1.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-orange-50 hover:text-[#EA580C] cursor-pointer"
-                  title="Decrease Indent"
-                >
-                  <IndentDecrease className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    execFormat('indent');
-                  }}
-                  className="p-1.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-orange-50 hover:text-[#EA580C] cursor-pointer"
-                  title="Increase Indent"
-                >
-                  <IndentIncrease className="w-3.5 h-3.5" />
-                </button>
-
-                <span className="h-4 w-px bg-slate-200 mx-1" />
-
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    handleRemoveExtraSpaces();
-                  }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-orange-50 hover:border-orange-300 hover:text-[#EA580C] font-semibold cursor-pointer"
-                  title="Remove repeated blank lines and repeated spaces in normal paragraphs"
-                >
-                  <Sparkles className="w-3.5 h-3.5 text-[#F97316]" />
-                  <span>Remove Extra Spaces</span>
-                </button>
+      {/* Compact contextual bar — only shown when a notice or link dialog is active */}
+      {(cleanupNotice || fitNotice || linkModalOpen) && (
+        <div className="bg-white border border-[#C6CFD9] rounded-[3px] px-3 py-1.5 text-xs space-y-1.5 shadow-xs">
+          {cleanupNotice && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-emerald-700">{cleanupNotice}</span>
+              <div className="flex items-center gap-2">
                 {canUndoCleanup && (
                   <button
                     type="button"
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      handleUndoRemoveSpaces();
-                    }}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold cursor-pointer"
-                    title="Undo last Remove Extra Spaces action"
+                    onClick={handleUndoRemoveSpaces}
+                    className="px-2 py-0.5 rounded-[2px] border border-amber-300 bg-amber-50 text-amber-800 font-semibold hover:bg-amber-100 cursor-pointer"
                   >
-                    <Undo2 className="w-3 h-3" />
-                    <span>Undo</span>
+                    Undo
                   </button>
                 )}
-              </>
-            )}
-
-            {ribbonTab === 'insert' && (
-              <>
                 <button
                   type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    imageInputRef.current?.click();
-                  }}
-                  className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-orange-50 hover:text-[#EA580C] text-slate-700 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  onClick={() => setCleanupNotice('')}
+                  className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                  aria-label="Dismiss message"
                 >
-                  <ImagePlus className="w-3.5 h-3.5 text-[#F97316]" />
-                  <span>Insert Picture</span>
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    handleInsertTableAtCursor();
-                  }}
-                  className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-orange-50 hover:text-[#EA580C] text-slate-700 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Table2 className="w-3.5 h-3.5 text-[#F97316]" />
-                  <span>Insert 3×3 Table</span>
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    openHyperlinkPopover();
-                  }}
-                  className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-orange-50 hover:text-[#EA580C] text-slate-700 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Link2 className="w-3.5 h-3.5 text-[#F97316]" />
-                  <span>Hyperlink</span>
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    insertPageBreakAtCursor();
-                  }}
-                  className="px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-orange-50 hover:border-[#F97316] hover:text-[#EA580C] text-slate-700 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <ScissorsLineDashed className="w-3.5 h-3.5" />
-                  <span>Page Break</span>
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    insertSectionBreakAtCursor();
-                  }}
-                  className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-orange-50 hover:text-[#EA580C] text-slate-700 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <span>+ Section Break</span>
-                </button>
-
-                <span className="h-4 w-px bg-slate-200 mx-1" />
-
-                <input
-                  type="text"
-                  value={runningHeader}
-                  onChange={(e) => setRunningHeader(e.target.value)}
-                  placeholder="Running Header text..."
-                  className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-xs w-36"
-                />
-                <input
-                  type="text"
-                  value={runningFooter}
-                  onChange={(e) => setRunningFooter(e.target.value)}
-                  placeholder="Running Footer text..."
-                  className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-xs w-36"
-                />
-                <select
-                  value={pageNumPosition}
-                  onChange={(e) => setPageNumPosition(e.target.value)}
-                  className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-xs"
-                  title="Page Number Alignment"
-                >
-                  <option value="center">Page # Bottom Center</option>
-                  <option value="right">Page # Bottom Right</option>
-                  <option value="none">Hide Page #</option>
-                </select>
-              </>
-            )}
-
-            {ribbonTab === 'layout' && (
-              <>
-                <select
-                  value={orientation}
-                  onChange={(e) => setOrientation(e.target.value)}
-                  className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-xs font-medium"
-                  title="Page Orientation"
-                >
-                  <option value="portrait">Portrait (21 × 29.7 cm)</option>
-                  <option value="landscape">Landscape (29.7 × 21 cm)</option>
-                </select>
-
-                <select
-                  value={marginsPreset}
-                  onChange={(e) => setMarginsPreset(e.target.value)}
-                  className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-xs font-medium"
-                  title="Page Margins"
-                >
-                  <option value="academic">Margins: Academic (1.5&quot; Left, 1&quot; Others)</option>
-                  <option value="normal">Margins: Normal (1&quot; All)</option>
-                  <option value="narrow">Margins: Narrow (0.5&quot; All)</option>
-                  <option value="wide">Margins: Wide (1.5&quot; L/R)</option>
-                </select>
-
-                <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-slate-200 bg-white">
-                  <Columns2 className="w-3.5 h-3.5 text-slate-600" />
-                  <select
-                    value={columnsCount}
-                    onChange={(e) => setColumnsCount(Number(e.target.value))}
-                    className="bg-transparent text-xs font-medium outline-none"
-                    title="Columns"
-                  >
-                    <option value={1}>1 Column</option>
-                    <option value={2}>2 Columns</option>
-                    <option value={3}>3 Columns</option>
-                  </select>
-                </div>
-
-                <select
-                  value={pageBorderStyle}
-                  onChange={(e) => setPageBorderStyle(e.target.value)}
-                  className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-xs font-medium"
-                  title="Page Border"
-                >
-                  <option value="none">Border: None</option>
-                  <option value="solid">Border: Thin Solid</option>
-                  <option value="double">Border: Double Classic</option>
-                  <option value="thick">Border: Thick Box</option>
-                </select>
-                {pageBorderStyle !== 'none' && (
-                  <input
-                    type="color"
-                    value={pageBorderColor}
-                    onChange={(e) => setPageBorderColor(e.target.value)}
-                    className="w-6 h-6 rounded border border-slate-200 cursor-pointer"
-                    title="Border Color"
-                  />
-                )}
-
-                <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-slate-200 bg-white">
-                  <Stamp className="w-3.5 h-3.5 text-slate-600" />
-                  <select
-                    value={
-                      ['', 'DRAFT', 'CONFIDENTIAL', 'SAMPLE', 'APPROVED'].includes(watermarkText)
-                        ? watermarkText
-                        : 'CUSTOM'
-                    }
-                    onChange={(e) =>
-                      setWatermarkText(e.target.value === 'CUSTOM' ? 'PROJECT REPORT' : e.target.value)
-                    }
-                    className="bg-transparent text-xs font-medium outline-none"
-                    title="Page Watermark"
-                  >
-                    <option value="">Watermark: None</option>
-                    <option value="DRAFT">DRAFT</option>
-                    <option value="CONFIDENTIAL">CONFIDENTIAL</option>
-                    <option value="SAMPLE">SAMPLE</option>
-                    <option value="APPROVED">APPROVED</option>
-                    <option value="CUSTOM">Custom...</option>
-                  </select>
-                  {watermarkText && (
-                    <input
-                      type="text"
-                      value={watermarkText}
-                      onChange={(e) => setWatermarkText(e.target.value)}
-                      className="w-24 px-1.5 py-0.5 border-l border-slate-200 text-xs outline-none"
-                      placeholder="Watermark"
-                    />
-                  )}
-                </div>
-              </>
-            )}
-
-            {ribbonTab === 'review' && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Search className="w-3.5 h-3.5 text-[#F97316]" />
-                <input
-                  type="text"
-                  value={findQuery}
-                  onChange={(e) => setFindQuery(e.target.value)}
-                  placeholder="Find word..."
-                  className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs w-36"
-                />
-                <input
-                  type="text"
-                  value={replaceQuery}
-                  onChange={(e) => setReplaceQuery(e.target.value)}
-                  placeholder="Replace with..."
-                  className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs w-36"
-                />
-                <button
-                  type="button"
-                  onClick={handleReplaceAll}
-                  className="px-2.5 py-1 rounded-lg bg-[#EA580C] text-white font-semibold hover:brightness-105 cursor-pointer"
-                >
-                  Replace All
-                </button>
-                {replaceNotice && (
-                  <span className="text-[11px] font-semibold text-emerald-700">{replaceNotice}</span>
-                )}
-              </div>
-            )}
-
-            {/* Contextual Table Tools */}
-            {insideTableEl && (
-              <div className="inline-flex flex-wrap items-center gap-1 ml-1 px-2 py-0.5 rounded-lg bg-slate-100 border border-slate-300">
-                <span className="text-[10.5px] font-bold text-slate-600">Table:</span>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    addTableRow();
-                  }}
-                  className="text-[11px] font-semibold text-slate-700 hover:text-[#EA580C] cursor-pointer px-1"
-                >
-                  +Row
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    deleteTableRow();
-                  }}
-                  className="text-[11px] font-semibold text-slate-700 hover:text-[#EA580C] cursor-pointer px-1"
-                >
-                  -Row
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    addTableColumn();
-                  }}
-                  className="text-[11px] font-semibold text-slate-700 hover:text-[#EA580C] cursor-pointer px-1"
-                >
-                  +Col
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    deleteTableColumn();
-                  }}
-                  className="text-[11px] font-semibold text-slate-700 hover:text-[#EA580C] cursor-pointer px-1"
-                >
-                  -Col
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    mergeTableCellRight();
-                  }}
-                  className="text-[11px] font-semibold text-slate-700 hover:text-[#EA580C] cursor-pointer px-1"
-                  title="Merge active cell with cell on the right"
-                >
-                  Merge Right
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    splitTableCell();
-                  }}
-                  className="text-[11px] font-semibold text-slate-700 hover:text-[#EA580C] cursor-pointer px-1"
-                  title="Split merged cell"
-                >
-                  Split Cell
+                  <X className="w-3.5 h-3.5" />
                 </button>
               </div>
-            )}
+            </div>
+          )}
 
-            {/* Contextual Picture / Diagram / Block Relocation & Wrapping Tools */}
-            {selectedFigureEl && (
-              <div className="inline-flex flex-wrap items-center gap-1 ml-1 px-2 py-0.5 rounded-lg bg-orange-50 border border-[#F97316]/50">
-                <span className="text-[10.5px] font-bold text-[#EA580C] capitalize">
-                  {selectedBlockKind || 'Block'}:
-                </span>
-                <button
-                  type="button"
-                  onClick={() => moveSelectedBlock(-1)}
-                  className="px-1 py-0.5 text-[11px] font-semibold text-slate-700 hover:text-[#EA580C] inline-flex items-center gap-0.5 cursor-pointer"
-                  title="Move Up / to Previous A4 Page"
-                >
-                  <ArrowUp className="w-3 h-3" />
-                  <span>Prev Page</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => moveSelectedBlock(1)}
-                  className="px-1 py-0.5 text-[11px] font-semibold text-slate-700 hover:text-[#EA580C] inline-flex items-center gap-0.5 cursor-pointer"
-                  title="Move Down / to Next A4 Page"
-                >
-                  <ArrowDown className="w-3 h-3" />
-                  <span>Next Page</span>
-                </button>
-                {(selectedBlockKind === 'diagram' || selectedBlockKind === 'screenshot') && (
-                  <>
-                    <span className="h-3 w-px bg-orange-200 mx-0.5" />
-                    <WrapText className="w-3 h-3 text-[#EA580C]" />
-                    <select
-                      value={selectedFigureWrap}
-                      onChange={(e) => setFigureWrap(e.target.value)}
-                      className="text-[11px] bg-white border border-orange-200 rounded px-1 py-0.5 text-slate-700"
-                      title="Text Wrapping around Image"
-                    >
-                      <option value="inline">Inline Center</option>
-                      <option value="left">Wrap Left</option>
-                      <option value="right">Wrap Right</option>
-                    </select>
-                    <select
-                      value={selectedFigureCrop}
-                      onChange={(e) => setFigureCrop(e.target.value)}
-                      className="text-[11px] bg-white border border-orange-200 rounded px-1 py-0.5 text-slate-700"
-                      title="Image Crop Aspect"
-                    >
-                      <option value="auto">Crop: Auto</option>
-                      <option value="16/9">Crop: 16:9</option>
-                      <option value="4/3">Crop: 4:3</option>
-                      <option value="1/1">Crop: 1:1</option>
-                    </select>
-                    <button
-                      type="button"
-                      onClick={() => resizeSelectedFigure(-0.1)}
-                      className="p-0.5 text-slate-700 hover:text-[#EA580C] cursor-pointer"
-                      title="Shrink image"
-                    >
-                      <Minimize2 className="w-3.5 h-3.5" />
-                    </button>
-                    <span className="text-[11px] font-bold text-slate-700">
-                      {Math.round(selectedFigureScale * 100)}%
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => resizeSelectedFigure(0.1)}
-                      className="p-0.5 text-slate-700 hover:text-[#EA580C] cursor-pointer"
-                      title="Enlarge image"
-                    >
-                      <Maximize2 className="w-3.5 h-3.5" />
-                    </button>
-                    {selectedBlockKind === 'diagram' && (
-                      <button
-                        type="button"
-                        onClick={fitSelectedDiagramToPage}
-                        className="ml-1 px-2 py-0.5 rounded bg-white border border-orange-300 text-[11px] font-semibold text-[#EA580C] hover:bg-orange-100 transition cursor-pointer"
-                        title="Resize this diagram to fit the remaining space on the page (or previous page gap)"
-                      >
-                        Fit to remaining space
-                      </button>
-                    )}
-                  </>
-                )}
-                {(selectedBlockKind === 'screenshot' || selectedBlockKind === 'table') && (
-                  <button
-                    type="button"
-                    onClick={deleteSelectedBlock}
-                    className="p-0.5 text-rose-600 hover:text-rose-700 cursor-pointer ml-0.5"
-                    title="Delete selected item"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-        )}
-
-        {cleanupNotice && (
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
-            <span className="font-medium text-emerald-700">{cleanupNotice}</span>
-            <div className="flex items-center gap-2">
-              {canUndoCleanup && (
-                <button
-                  type="button"
-                  onClick={handleUndoRemoveSpaces}
-                  className="px-2 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-800 font-semibold hover:bg-amber-100 cursor-pointer"
-                >
-                  Undo
-                </button>
-              )}
+          {fitNotice && (
+            <div
+              className={`flex items-center justify-between gap-2 ${
+                fitNotice.tone === 'warn' ? 'text-amber-700' : 'text-emerald-700'
+              }`}
+            >
+              <span className="font-medium">{fitNotice.text}</span>
               <button
                 type="button"
-                onClick={() => setCleanupNotice('')}
+                onClick={() => setFitNotice(null)}
                 className="text-slate-400 hover:text-slate-700 cursor-pointer"
                 aria-label="Dismiss message"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
-          </div>
-        )}
+          )}
 
-        {fitNotice && (
-          <div
-            className={`flex items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs ${
-              fitNotice.tone === 'warn' ? 'text-amber-700' : 'text-emerald-700'
-            }`}
-          >
-            <span className="font-medium">{fitNotice.text}</span>
-            <button
-              type="button"
-              onClick={() => setFitNotice(null)}
-              className="text-slate-400 hover:text-slate-700 cursor-pointer"
-              aria-label="Dismiss message"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
+          {linkModalOpen && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Link2 className="w-3.5 h-3.5 text-[#2B579A]" />
+              <input
+                type="text"
+                value={linkLabel}
+                onChange={(e) => setLinkLabel(e.target.value)}
+                placeholder="Link text"
+                className="px-2 py-1 rounded-[2px] border border-[#C6CFD9] w-36"
+              />
+              <input
+                type="url"
+                value={linkUrl}
+                onChange={(e) => setLinkUrl(e.target.value)}
+                placeholder="https://example.com"
+                className="px-2 py-1 rounded-[2px] border border-[#C6CFD9] w-56"
+              />
+              <button
+                type="button"
+                onClick={applyHyperlink}
+                className="px-2.5 py-1 rounded-[2px] bg-[#2B579A] text-white font-semibold cursor-pointer hover:bg-[#1E4278]"
+              >
+                Insert Link
+              </button>
+              <button
+                type="button"
+                onClick={() => setLinkModalOpen(false)}
+                className="px-2 py-1 rounded-[2px] border border-[#C6CFD9] text-slate-600 cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
-        {linkModalOpen && (
-          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 text-xs">
-            <Link2 className="w-3.5 h-3.5 text-[#F97316]" />
-            <input
-              type="text"
-              value={linkLabel}
-              onChange={(e) => setLinkLabel(e.target.value)}
-              placeholder="Link text"
-              className="px-2 py-1 rounded-lg border border-slate-200 w-36"
-            />
-            <input
-              type="url"
-              value={linkUrl}
-              onChange={(e) => setLinkUrl(e.target.value)}
-              placeholder="https://example.com"
-              className="px-2 py-1 rounded-lg border border-slate-200 w-56"
-            />
-            <button
-              type="button"
-              onClick={applyHyperlink}
-              className="px-2.5 py-1 rounded-lg bg-[#EA580C] text-white font-semibold cursor-pointer"
-            >
-              Insert Link
-            </button>
-            <button
-              type="button"
-              onClick={() => setLinkModalOpen(false)}
-              className="px-2 py-1 rounded-lg border border-slate-200 text-slate-600 cursor-pointer"
-            >
-              Cancel
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* Document Outline Sidebar + Discrete MS Word A4 Desk */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-        <aside className="xl:col-span-3 bg-white border border-slate-200/80 rounded-2xl p-3 shadow-xs xl:sticky xl:top-36 max-h-[72vh] overflow-y-auto">
-          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 px-2 mb-2">
-            Document Navigation
-          </p>
-          <div className="space-y-1">
-            {sheets
-              .filter((s) => s.kind !== 'chapter-body')
-              .map((s) => (
+            {/* Document Outline Sidebar + Discrete MS Word A4 Desk */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+        {showNavPane && (
+          <aside className="xl:col-span-3 bg-white border border-[#C6CFD9] rounded-[3px] p-2.5 shadow-xs xl:sticky xl:top-32 max-h-[75vh] overflow-y-auto">
+            <p className="text-[11px] font-bold uppercase tracking-wider text-[#2B579A] px-2 pb-1.5 mb-1 border-b border-[#E5E9F0]">
+              Navigation
+            </p>
+            <div className="space-y-0.5">
+              {sheets
+                .filter((s) => s.kind !== 'chapter-body')
+                .map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => scrollToSheetPage(s.pageNumber)}
+                    className="w-full text-left px-2 py-1 rounded-[2px] text-[11.5px] hover:bg-[#EAF1FA] hover:text-[#2B579A] text-slate-700 flex items-center justify-between gap-2 transition cursor-pointer"
+                  >
+                    <span className="truncate">{s.title}</span>
+                    <span className="text-[10px] font-semibold text-slate-400">P{s.pageNumber}</span>
+                  </button>
+                ))}
+              <div className="border-t border-[#E5E9F0] my-1.5" />
+              {(report.chapters || []).map((ch) => (
                 <button
-                  key={s.id}
+                  key={ch.number}
                   type="button"
-                  onClick={() => scrollToSheetPage(s.pageNumber)}
-                  className="w-full text-left px-2.5 py-1.5 rounded-xl text-xs hover:bg-orange-50/70 hover:text-[#EA580C] text-slate-700 flex items-center justify-between gap-2 transition cursor-pointer"
+                  onClick={() => scrollToChapter(ch.number)}
+                  className="w-full text-left px-2 py-1 rounded-[2px] text-[11.5px] font-semibold hover:bg-[#EAF1FA] hover:text-[#2B579A] text-slate-800 truncate transition cursor-pointer"
                 >
-                  <span className="truncate font-medium">{s.title}</span>
-                  <span className="text-[10.5px] font-bold text-slate-400">P{s.pageNumber}</span>
+                  {ch.heading}
                 </button>
               ))}
-            <div className="border-t border-slate-100 my-1.5" />
-            {(report.chapters || []).map((ch) => (
-              <button
-                key={ch.number}
-                type="button"
-                onClick={() => scrollToChapter(ch.number)}
-                className="w-full text-left px-2.5 py-1.5 rounded-xl text-xs font-semibold hover:bg-orange-50/70 hover:text-[#EA580C] text-slate-800 truncate transition cursor-pointer"
-              >
-                {ch.heading}
-              </button>
-            ))}
-          </div>
-        </aside>
+            </div>
+          </aside>
+        )}
 
         {/* Genuine Discrete 21 cm x 29.7 cm A4 Print Layout Sheets */}
         <div
           ref={deskRef}
-          className={`xl:col-span-9 relative rounded-2xl bg-slate-300/70 border border-slate-300/80 p-5 sm:p-8 overflow-x-auto${
+          className={`${
+            showNavPane ? 'xl:col-span-9' : 'xl:col-span-12'
+          } relative rounded-[3px] bg-[#E6EAF0] border border-[#C6CFD9] p-4 sm:p-6 overflow-x-auto${
             isEditMode ? ' is-edit-mode' : ''
-          }`}
+          }${showFormattingMarks ? ' show-marks' : ''}`}
         >
+          {/* Classic MS Word Horizontal Ruler (cm) */}
+          {showRuler && (
+            <div className="flex justify-center mb-2 select-none pointer-events-none">
+              <div
+                className="relative h-[22px] bg-white border border-[#C6CFD9] overflow-hidden shrink-0"
+                style={{
+                  width: orientation === 'landscape' ? '29.7cm' : '21cm',
+                  transform: `scale(${zoom})`,
+                  transformOrigin: 'top center',
+                }}
+              >
+                <div
+                  className="absolute top-0 bottom-0 left-0 bg-[#E2E8F0]"
+                  style={{
+                    width:
+                      marginsPreset === 'narrow'
+                        ? '0.5in'
+                        : marginsPreset === 'normal'
+                        ? '1in'
+                        : '1.5in',
+                  }}
+                />
+                <div
+                  className="absolute top-0 bottom-0 right-0 bg-[#E2E8F0]"
+                  style={{
+                    width:
+                      marginsPreset === 'narrow'
+                        ? '0.5in'
+                        : marginsPreset === 'wide'
+                        ? '1.5in'
+                        : '1in',
+                  }}
+                />
+                <div className="relative h-full flex items-end">
+                  {Array.from({ length: orientation === 'landscape' ? 30 : 21 }).map((_, cm) => (
+                    <div
+                      key={cm}
+                      style={{ width: '1cm' }}
+                      className="h-full border-r border-slate-300/80 flex items-center justify-end pr-0.5 text-[8.5px] text-slate-600 shrink-0"
+                    >
+                      {cm + 1}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Corner drag-resize handles overlay (rendered outside contentEditable so never saved/exported) */}
           {isEditMode && isResizableFigureRole(selectedBlockKind) && resizeOverlayRect && (
             <div
-              className="pointer-events-none absolute z-30 border border-dashed border-[#F97316]"
+              className="pointer-events-none absolute z-30 border border-dashed border-[#2B579A]"
               style={{
                 left: `${resizeOverlayRect.left}px`,
                 top: `${resizeOverlayRect.top}px`,
@@ -3724,16 +3947,17 @@ export function ReportPreview({
                   key={h.key}
                   type="button"
                   tabIndex={-1}
+                  data-resize-handle="true"
                   onPointerDown={(e) => startCornerResize(e, h.key)}
-                  title="Drag to resize diagram"
-                  className={`pointer-events-auto absolute w-3.5 h-3.5 rounded-[3px] bg-white border-2 border-[#EA580C] shadow-sm hover:bg-[#F97316] transition-colors ${h.cls}`}
+                  title="Drag to resize"
+                  className={`pointer-events-auto absolute w-3 h-3 rounded-[2px] bg-white border-2 border-[#2B579A] shadow-sm hover:bg-[#2B579A] transition-colors ${h.cls}`}
                 />
               ))}
             </div>
           )}
 
           <div
-            className="flex flex-col items-center gap-7 origin-top"
+            className="flex flex-col items-center gap-6 origin-top"
             style={{ transform: `scale(${zoom})`, transformOrigin: 'top center' }}
           >
             {sheets.map((sheet) => {
@@ -4247,40 +4471,146 @@ export function ReportPreview({
               }
 
               if (sheet.kind === 'toc' || sheet.kind === 'toc-cont') {
+                const isFirstToc = sheet.kind === 'toc';
+                const prevTocRowsCount = isFirstToc
+                  ? 0
+                  : sheets.find((s) => s.kind === 'toc')?.tocRows?.length || 0;
+                const lastTocSheet = [...sheets].reverse().find((s) => s.kind === 'toc' || s.kind === 'toc-cont');
+                const isLastToc = lastTocSheet?.id === sheet.id;
                 return (
                   <div
                     key={sheet.id}
                     id={`a4-page-${sheet.pageNumber}`}
                     ref={(el) => {
-                      if (el) sheetCardRefs.current[sheet.id] = el;
-                      else delete sheetCardRefs.current[sheet.id];
+                      if (el) {
+                        sheetCardRefs.current[sheet.id] = el;
+                        tocCardRefs.current[sheet.id] = el;
+                      } else {
+                        delete sheetCardRefs.current[sheet.id];
+                        delete tocCardRefs.current[sheet.id];
+                      }
                     }}
                     className="a4-page rounded-sm"
                   >
                     <div>
-                      {sheet.kind === 'toc' && (
-                        <h2 className="a4-chapter-heading">TABLE OF CONTENTS</h2>
+                      {isFirstToc && (
+                        <h2
+                          key={`toc-title-${tocRevision}`}
+                          data-toc-title="true"
+                          contentEditable={isEditMode}
+                          suppressContentEditableWarning
+                          onInput={() => {
+                            tocDirtyRef.current = true;
+                          }}
+                          onBlur={() => {
+                            if (tocDirtyRef.current) onUpdateReport(buildSyncedReport());
+                          }}
+                          className="a4-chapter-heading"
+                        >
+                          {report.tocTitle || 'TABLE OF CONTENTS'}
+                        </h2>
                       )}
-                      <div className="space-y-1.5 text-[11pt] leading-[1.4]">
-                        {(sheet.tocRows || []).map((row, rIdx) => (
-                          <button
-                            key={rIdx}
-                            type="button"
-                            onClick={() => scrollToSheetPage(row.page)}
-                            className={`w-full flex items-baseline gap-2 text-left hover:text-[#EA580C] transition cursor-pointer ${
-                              row.level === 0
-                                ? 'font-bold pt-1'
-                                : row.level === 1
-                                ? 'pl-5 font-normal'
-                                : 'pl-10 font-normal text-[10.5pt]'
-                            }`}
-                          >
-                            <span className="shrink-0">{row.text}</span>
-                            <span className="flex-1 border-b border-dotted border-slate-400 mx-1" />
-                            <span className="shrink-0 font-semibold">{row.page}</span>
-                          </button>
-                        ))}
+                      <div key={`toc-body-${tocRevision}`} className="space-y-1.5 text-[11pt] leading-[1.4]">
+                        {(sheet.tocRows || []).map((row, rIdx) => {
+                          const globalIdx = prevTocRowsCount + rIdx;
+                          const rowCls = `w-full flex items-baseline gap-2 text-left group ${
+                            row.level === 0
+                              ? 'font-bold pt-1'
+                              : row.level === 1
+                              ? 'pl-5 font-normal'
+                              : 'pl-10 font-normal text-[10.5pt]'
+                          }`;
+                          if (isEditMode) {
+                            return (
+                              <div
+                                key={`${tocRevision}-${globalIdx}`}
+                                data-toc-row="true"
+                                data-toc-level={row.level || 0}
+                                className={rowCls}
+                              >
+                                <span
+                                  data-toc-text="true"
+                                  contentEditable
+                                  suppressContentEditableWarning
+                                  onInput={() => {
+                                    tocDirtyRef.current = true;
+                                  }}
+                                  onBlur={() => {
+                                    if (tocDirtyRef.current) onUpdateReport(buildSyncedReport());
+                                  }}
+                                  className="shrink-0 outline-none cursor-text min-w-[24px]"
+                                >
+                                  {row.text}
+                                </span>
+                                <span className="flex-1 border-b border-dotted border-slate-400 mx-1" />
+                                <span
+                                  data-toc-page="true"
+                                  contentEditable
+                                  suppressContentEditableWarning
+                                  onInput={() => {
+                                    tocDirtyRef.current = true;
+                                  }}
+                                  onBlur={() => {
+                                    if (tocDirtyRef.current) onUpdateReport(buildSyncedReport());
+                                  }}
+                                  className="shrink-0 font-semibold outline-none cursor-text min-w-[16px] text-right"
+                                >
+                                  {row.page}
+                                </span>
+                                <button
+                                  type="button"
+                                  data-ui-control="true"
+                                  title="Delete row"
+                                  onClick={() => handleDeleteTocRow(globalIdx)}
+                                  className="opacity-0 group-hover:opacity-100 ml-1 px-1 text-[11px] leading-none text-red-500 hover:bg-red-50 rounded cursor-pointer transition"
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            );
+                          }
+                          return (
+                            <button
+                              key={rIdx}
+                              type="button"
+                              data-toc-row="true"
+                              data-toc-level={row.level || 0}
+                              onClick={() => scrollToSheetPage(row.page)}
+                              className={`${rowCls} hover:text-[#EA580C] transition cursor-pointer`}
+                            >
+                              <span data-toc-text="true" className="shrink-0">{row.text}</span>
+                              <span className="flex-1 border-b border-dotted border-slate-400 mx-1" />
+                              <span data-toc-page="true" className="shrink-0 font-semibold">{row.page}</span>
+                            </button>
+                          );
+                        })}
                       </div>
+                      {isEditMode && isLastToc && (
+                        <div data-ui-control="true" className="mt-3 flex items-center gap-2 text-[10.5px]" style={{ fontFamily: "'Segoe UI', sans-serif" }}>
+                          <button
+                            type="button"
+                            onClick={() => handleAddTocRow(0)}
+                            className="px-2 py-0.5 rounded-[2px] border border-[#2B579A]/40 bg-[#EAF1FA] text-[#2B579A] font-semibold hover:bg-[#D5E1F2] cursor-pointer"
+                          >
+                            + Add Chapter Row
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleAddTocRow(1)}
+                            className="px-2 py-0.5 rounded-[2px] border border-slate-300 bg-white text-slate-700 font-medium hover:bg-slate-50 cursor-pointer"
+                          >
+                            + Add Section Row
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleUpdateToc}
+                            className="ml-auto px-2 py-0.5 rounded-[2px] border border-slate-300 bg-white text-slate-600 hover:bg-slate-50 cursor-pointer"
+                            title="Reset to auto-calculated chapter page numbers"
+                          >
+                            Reset Auto TOC
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     <div className="pt-3 text-center text-[10.5pt] text-slate-800">
@@ -4296,14 +4626,33 @@ export function ReportPreview({
                     key={sheet.id}
                     id={`a4-page-${sheet.pageNumber}`}
                     ref={(el) => {
-                      if (el) sheetCardRefs.current[sheet.id] = el;
-                      else delete sheetCardRefs.current[sheet.id];
+                      if (el) {
+                        sheetCardRefs.current[sheet.id] = el;
+                        lofCardRef.current = el;
+                      } else {
+                        delete sheetCardRefs.current[sheet.id];
+                        lofCardRef.current = null;
+                      }
                     }}
                     className="a4-page rounded-sm"
                   >
                     <div>
-                      <h2 className="a4-chapter-heading">LIST OF FIGURES</h2>
-                      <table className="w-full border-collapse border border-slate-700 text-[11pt] leading-[1.35]">
+                      <h2
+                        key={`lof-title-${lofRevision}`}
+                        data-lof-title="true"
+                        contentEditable={isEditMode}
+                        suppressContentEditableWarning
+                        onInput={() => {
+                          lofDirtyRef.current = true;
+                        }}
+                        onBlur={() => {
+                          if (lofDirtyRef.current) onUpdateReport(buildSyncedReport());
+                        }}
+                        className="a4-chapter-heading"
+                      >
+                        {report.lofTitle || 'LIST OF FIGURES'}
+                      </h2>
+                      <table key={`lof-tbl-${lofRevision}`} className="w-full border-collapse border border-slate-700 text-[11pt] leading-[1.35]">
                         <thead>
                           <tr>
                             <th className="border border-slate-700 py-1.5 px-2.5 text-center w-24 font-bold">
@@ -4320,23 +4669,91 @@ export function ReportPreview({
                         <tbody>
                           {(sheet.lofRows || []).map((row, idx) => (
                             <tr
-                              key={idx}
-                              onClick={() => scrollToSheetPage(Number(row[2]))}
-                              className="hover:bg-orange-50/60 cursor-pointer transition"
+                              key={`${lofRevision}-${idx}`}
+                              data-lof-row="true"
+                              onClick={isEditMode ? undefined : () => scrollToSheetPage(Number(row[2]))}
+                              className={`group relative ${
+                                isEditMode ? '' : 'hover:bg-orange-50/60 cursor-pointer transition'
+                              }`}
                             >
-                              <td className="border border-slate-700 py-1.5 px-2.5 text-center">
+                              <td
+                                data-lof-sl="true"
+                                contentEditable={isEditMode}
+                                suppressContentEditableWarning
+                                onInput={() => {
+                                  lofDirtyRef.current = true;
+                                }}
+                                onBlur={() => {
+                                  if (lofDirtyRef.current) onUpdateReport(buildSyncedReport());
+                                }}
+                                className="border border-slate-700 py-1.5 px-2.5 text-center outline-none"
+                              >
                                 {row[0]}
                               </td>
-                              <td className="border border-slate-700 py-1.5 px-2.5 text-left">
+                              <td
+                                data-lof-content="true"
+                                contentEditable={isEditMode}
+                                suppressContentEditableWarning
+                                onInput={() => {
+                                  lofDirtyRef.current = true;
+                                }}
+                                onBlur={() => {
+                                  if (lofDirtyRef.current) onUpdateReport(buildSyncedReport());
+                                }}
+                                className="border border-slate-700 py-1.5 px-2.5 text-left outline-none"
+                              >
                                 {row[1]}
                               </td>
-                              <td className="border border-slate-700 py-1.5 px-2.5 text-center">
-                                {row[2]}
+                              <td className="border border-slate-700 py-1.5 px-2.5 text-center relative">
+                                <span
+                                  data-lof-page="true"
+                                  contentEditable={isEditMode}
+                                  suppressContentEditableWarning
+                                  onInput={() => {
+                                    lofDirtyRef.current = true;
+                                  }}
+                                  onBlur={() => {
+                                    if (lofDirtyRef.current) onUpdateReport(buildSyncedReport());
+                                  }}
+                                  className="inline-block min-w-[16px] outline-none"
+                                >
+                                  {row[2]}
+                                </span>
+                                {isEditMode && (
+                                  <button
+                                    type="button"
+                                    data-ui-control="true"
+                                    title="Delete row"
+                                    onClick={() => handleDeleteLofRow(idx)}
+                                    className="opacity-0 group-hover:opacity-100 absolute right-0.5 top-1/2 -translate-y-1/2 px-1 text-[11px] leading-none text-red-500 hover:bg-red-50 rounded cursor-pointer transition"
+                                  >
+                                    ×
+                                  </button>
+                                )}
                               </td>
                             </tr>
                           ))}
                         </tbody>
                       </table>
+                      {isEditMode && (
+                        <div data-ui-control="true" className="mt-3 flex items-center gap-2 text-[10.5px]" style={{ fontFamily: "'Segoe UI', sans-serif" }}>
+                          <button
+                            type="button"
+                            onClick={handleAddLofRow}
+                            className="px-2 py-0.5 rounded-[2px] border border-[#2B579A]/40 bg-[#EAF1FA] text-[#2B579A] font-semibold hover:bg-[#D5E1F2] cursor-pointer"
+                          >
+                            + Add Row
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleUpdateLof}
+                            className="ml-auto px-2 py-0.5 rounded-[2px] border border-slate-300 bg-white text-slate-600 hover:bg-slate-50 cursor-pointer"
+                            title="Reset to auto-calculated list of figures"
+                          >
+                            Reset Auto Figures
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     <div className="pt-3 text-center text-[10.5pt] text-slate-800">
@@ -4370,7 +4787,7 @@ export function ReportPreview({
                   }}
                   tabIndex={-1}
                   onKeyDown={handleSheetCardKeyDown}
-                  style={{ ...orientStyle, ...marginStyle, position: 'relative' }}
+                  style={{ ...orientStyle, ...marginStyle, backgroundColor: pageColor || '#ffffff', position: 'relative' }}
                   className="a4-page rounded-sm outline-none"
                 >
                   {/* Page Border Overlay */}
@@ -4410,6 +4827,7 @@ export function ReportPreview({
                       else delete sheetBodyRefs.current[sheet.id];
                     }}
                     contentEditable={isEditMode}
+                    spellCheck={isEditMode && spellCheckOn}
                     suppressContentEditableWarning
                     onFocus={() => {
                       activeSheetIdRef.current = sheet.id;
@@ -4457,44 +4875,136 @@ export function ReportPreview({
         </div>
       </div>
 
-      {/* Live Final A4 PDF Check Modal */}
-      {pdfModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl w-full max-w-5xl h-[88vh] flex flex-col overflow-hidden shadow-2xl">
-            <div className="flex items-center justify-between px-5 py-3 border-b border-slate-200">
-              <div>
-                <h4 className="font-display font-bold text-slate-900 text-sm sm:text-base">
-                  Final A4 PDF Preview (21 cm × 29.7 cm)
-                </h4>
-                <p className="text-xs text-slate-500">
-                  Generated directly from your live A4 Sheet View edits
-                </p>
+      {/* Exact Microsoft Word 2-row white Mini Toolbar popup (portaled to body so it follows viewport on every page) */}
+      {isEditMode &&
+        floatBarPos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <WordMiniToolbar
+            pos={floatBarPos}
+            fontFamily={fontFamily}
+            fontSize={fontSize}
+            textColor={textColor}
+            highlightColor={highlightColor}
+            activeFormats={activeFormats}
+            formatPainterActive={formatPainterActive}
+            onFormat={execFormat}
+            onStylePatch={applyParagraphStyleAtCursor}
+            onBlockStyle={applyBlockStylePreset}
+            onChangeTextColor={handleSetTextColor}
+            onChangeHighlight={handleSetHighlight}
+            onToggleFormatPainter={handleToggleFormatPainter}
+            onRestoreSelection={restoreSavedSelection}
+          />,
+          document.body
+        )}
+
+      {/* Word Count & Document Statistics Modal (portaled to body) */}
+      {statsOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="fixed inset-0 z-[9998] bg-black/50 flex items-center justify-center p-4">
+            <div className="bg-white border border-[#C6CFD9] rounded-[3px] shadow-2xl w-full max-w-sm overflow-hidden">
+              <div className="bg-[#2B579A] text-white px-4 py-2.5 flex items-center justify-between">
+                <span className="text-sm font-semibold">Word Count</span>
+                <button
+                  type="button"
+                  onClick={() => setStatsOpen(false)}
+                  className="p-0.5 rounded hover:bg-white/15 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setPdfModalOpen(false)}
-                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="p-4 text-[12.5px] text-slate-700 space-y-2">
+                {(() => {
+                  const liveText = getOrderedSheetBodyEls()
+                    .map((el) => el.textContent || '')
+                    .join(' ');
+                  const charsWith = liveText.length;
+                  const charsNo = liveText.replace(/\s+/g, '').length;
+                  const paras = getOrderedSheetBodyEls().reduce(
+                    (n, el) => n + el.querySelectorAll('p').length,
+                    0
+                  );
+                  const tables = getOrderedSheetBodyEls().reduce(
+                    (n, el) => n + el.querySelectorAll('table').length,
+                    0
+                  );
+                  const figs = getOrderedSheetBodyEls().reduce(
+                    (n, el) => n + el.querySelectorAll('[data-role="diagram"], [data-role="screenshot"]').length,
+                    0
+                  );
+                  return [
+                    ['Pages', sheets.length],
+                    ['Words', wordCount.toLocaleString()],
+                    ['Characters (no spaces)', charsNo.toLocaleString()],
+                    ['Characters (with spaces)', charsWith.toLocaleString()],
+                    ['Paragraphs', paras],
+                    ['Tables', tables],
+                    ['Figures & Diagrams', figs],
+                  ].map(([label, val]) => (
+                    <div key={label} className="flex justify-between border-b border-slate-100 pb-1 last:border-b-0">
+                      <span className="text-slate-600">{label}</span>
+                      <span className="font-semibold text-slate-900">{val}</span>
+                    </div>
+                  ));
+                })()}
+              </div>
+              <div className="px-4 py-2.5 bg-[#F8FAFC] border-t border-[#E5E9F0] flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setStatsOpen(false)}
+                  className="px-4 py-1 rounded-[2px] bg-[#2B579A] text-white text-xs font-semibold cursor-pointer hover:bg-[#1E4278]"
+                >
+                  Close
+                </button>
+              </div>
             </div>
-            <div className="flex-1 bg-slate-100 p-3">
-              {pdfPreviewLoading || !pdfPreviewUrl ? (
-                <div className="h-full flex flex-col items-center justify-center gap-2 text-slate-500 text-sm">
-                  <Loader2 className="w-7 h-7 text-[#F97316] animate-spin" />
-                  <span>Rendering exact A4 PDF...</span>
+          </div>,
+          document.body
+        )}
+
+      {/* Live Final A4 PDF Check Modal (portaled to body) */}
+      {pdfModalOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="fixed inset-0 z-[9998] bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl w-full max-w-5xl h-[88vh] flex flex-col overflow-hidden shadow-2xl">
+              <div className="flex items-center justify-between px-5 py-3 border-b border-slate-200">
+                <div>
+                  <h4 className="font-display font-bold text-slate-900 text-sm sm:text-base">
+                    Final A4 PDF Preview (21 cm × 29.7 cm)
+                  </h4>
+                  <p className="text-xs text-slate-500">
+                    Generated directly from your live A4 Sheet View edits
+                  </p>
                 </div>
-              ) : (
-                <iframe
-                  title="Final A4 PDF Preview"
-                  src={`${pdfPreviewUrl}#view=FitH`}
-                  className="w-full h-full rounded-xl border border-slate-200 bg-white"
-                />
-              )}
+                <button
+                  type="button"
+                  onClick={() => setPdfModalOpen(false)}
+                  className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <div className="flex-1 bg-slate-100 p-3">
+                {pdfPreviewLoading || !pdfPreviewUrl ? (
+                  <div className="h-full flex flex-col items-center justify-center gap-2 text-slate-500 text-sm">
+                    <Loader2 className="w-7 h-7 text-[#F97316] animate-spin" />
+                    <span>Rendering exact A4 PDF...</span>
+                  </div>
+                ) : (
+                  <iframe
+                    title="Final A4 PDF Preview"
+                    src={`${pdfPreviewUrl}#view=FitH`}
+                    className="w-full h-full rounded-xl border border-slate-200 bg-white"
+                  />
+                )}
+              </div>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

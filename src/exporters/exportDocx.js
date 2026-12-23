@@ -826,60 +826,84 @@ export async function exportReportToDocx(report) {
     }
   }
 
-  // Page 11–12: Table of Contents
-  children.push(makeChapterHeading('TABLE OF CONTENTS', true));
-  report.chapters.forEach((ch) => {
-    children.push(
-      new Paragraph({
-        spacing: { before: 80, after: 40 },
-        children: [
-          new TextRun({
-            text: `${ch.heading} .................................................... ${ch.tocPage || ''}`,
-            bold: true,
-            font: 'Times New Roman',
-            size: 23,
-          }),
-        ],
-      })
-    );
-    (ch.sections || []).forEach((sec) => {
+  // Page 11–12: Table of Contents (uses user edits when present)
+  children.push(makeChapterHeading(report.tocTitle || 'TABLE OF CONTENTS', true));
+  if (Array.isArray(report.customTocRows)) {
+    report.customTocRows.forEach((row) => {
+      const level = Number(row.level) || 0;
+      const dots = level === 0 ? ' .................................................... ' : level === 1 ? ' ........................................ ' : ' ............................ ';
       children.push(
         new Paragraph({
-          indent: { left: 360 },
-          spacing: { after: 30 },
+          indent: level === 0 ? undefined : { left: level === 1 ? 360 : 720 },
+          spacing: { before: level === 0 ? 80 : 0, after: level === 0 ? 40 : level === 1 ? 30 : 20 },
           children: [
             new TextRun({
-              text: `${sec.heading} ........................................ ${sec.tocPage || ''}`,
+              text: `${row.text ?? ''}${dots}${row.page ?? ''}`,
+              bold: level === 0,
               font: 'Times New Roman',
-              size: 21,
+              size: level === 0 ? 23 : level === 1 ? 21 : 20,
             }),
           ],
         })
       );
-      (sec.subsections || []).forEach((sub) => {
+    });
+  } else {
+    report.chapters.forEach((ch) => {
+      children.push(
+        new Paragraph({
+          spacing: { before: 80, after: 40 },
+          children: [
+            new TextRun({
+              text: `${ch.heading} .................................................... ${ch.tocPage || ''}`,
+              bold: true,
+              font: 'Times New Roman',
+              size: 23,
+            }),
+          ],
+        })
+      );
+      (ch.sections || []).forEach((sec) => {
         children.push(
           new Paragraph({
-            indent: { left: 720 },
-            spacing: { after: 20 },
+            indent: { left: 360 },
+            spacing: { after: 30 },
             children: [
               new TextRun({
-                text: `${sub.heading} ............................ ${sub.tocPage || ''}`,
+                text: `${sec.heading} ........................................ ${sec.tocPage || ''}`,
                 font: 'Times New Roman',
-                size: 20,
+                size: 21,
               }),
             ],
           })
         );
+        (sec.subsections || []).forEach((sub) => {
+          children.push(
+            new Paragraph({
+              indent: { left: 720 },
+              spacing: { after: 20 },
+              children: [
+                new TextRun({
+                  text: `${sub.heading} ............................ ${sub.tocPage || ''}`,
+                  font: 'Times New Roman',
+                  size: 20,
+                }),
+              ],
+            })
+          );
+        });
       });
     });
-  });
+  }
 
-  // Page 13: List of Figures
+  // Page 13: List of Figures (uses user edits when present)
+  const lofExportRows = Array.isArray(report.customLofRows)
+    ? report.customLofRows.map((r) => [r[0] ?? '', r[1] ?? '', String(r[2] ?? '')])
+    : (report.listOfFigures || []).map((f) => [f.slNo, f.content, String(f.pageNo)]);
   children.push(
-    makeChapterHeading('LIST OF FIGURES', true),
+    makeChapterHeading(report.lofTitle || 'LIST OF FIGURES', true),
     makeTable({
       headers: ['Sl.No', 'Content', 'Page No'],
-      rows: (report.listOfFigures || []).map((f) => [f.slNo, f.content, String(f.pageNo)]),
+      rows: lofExportRows,
     })
   );
 

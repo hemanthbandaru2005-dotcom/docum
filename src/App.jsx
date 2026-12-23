@@ -139,7 +139,7 @@ export default function App() {
       />
 
       {/* Main Content Area with subtle warm amber corner wave accents */}
-      <main className="relative flex-1 lg:ml-[228px] min-h-screen overflow-hidden pt-16 lg:pt-0">
+      <main className="relative flex-1 lg:ml-[228px] min-h-screen overflow-x-clip pt-16 lg:pt-0">
         {/* Top-right soft warm amber ribbon accent */}
         <svg
           viewBox="0 0 600 220"

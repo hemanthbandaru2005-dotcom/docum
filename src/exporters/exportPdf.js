@@ -700,10 +700,13 @@ export async function exportReportToPdf(report) {
     }
   }
 
-  // Reserve TOC pages (Pages 11–12) so we can stamp actual rendered chapter page numbers!
+  // Reserve TOC pages (Pages 11–12) so we can stamp actual or user-edited TOC rows!
   const tocStartIdx = pages.length;
   newPage();
-  const tocPage2Needed = report.chapters.reduce((n, c) => n + 1 + (c.sections?.length || 0), 0) > 26;
+  const tocItemCount = Array.isArray(report.customTocRows)
+    ? report.customTocRows.length
+    : report.chapters.reduce((n, c) => n + 1 + (c.sections?.length || 0), 0);
+  const tocPage2Needed = tocItemCount > 26;
   if (tocPage2Needed) newPage();
 
   // Reserve Page 13: List of Figures (populated with real rendered page numbers below)
@@ -846,14 +849,19 @@ export async function exportReportToPdf(report) {
     }
   }
 
-  // Stamp real List of Figures onto Page 13
+  // Stamp List of Figures onto Page 13 (uses user edits when present)
   page = pages[lofPageIdx];
   y = PAGE_BODY_TOP;
-  drawCenteredText('LIST OF FIGURES', timesBold, 16, ink, 14, false, false);
+  drawCenteredText(report.lofTitle || 'LIST OF FIGURES', timesBold, 16, ink, 14, false, false);
+  const lofPdfRows = Array.isArray(report.customLofRows)
+    ? report.customLofRows.map((r) => [String(r[0] ?? ''), String(r[1] ?? ''), String(r[2] ?? '')])
+    : realFigureRows.length
+    ? realFigureRows
+    : (report.listOfFigures || []).map((f) => [f.slNo, f.content, String(f.pageNo)]);
   drawTable(
     {
       headers: ['Sl.No', 'Content', 'Page No'],
-      rows: realFigureRows.length ? realFigureRows : (report.listOfFigures || []).map((f) => [f.slNo, f.content, String(f.pageNo)]),
+      rows: lofPdfRows,
     },
     10,
     [0.18, 0.64, 0.18],
@@ -864,18 +872,19 @@ export async function exportReportToPdf(report) {
   pdfDoc.setTitle(`${report.title || 'Project Report'} - Academic Report (A4)`);
   pdfDoc.setSubject('A4 Sheet Size: 21 cm x 29.7 cm (8.27 x 11.69 in) | 2480 x 3508 px @ 300 DPI');
 
-  // Fill reserved TOC pages with REAL computed page numbers!
+  // Fill reserved TOC pages with user-edited rows or REAL computed page numbers!
   let curTocPage = pages[tocStartIdx];
   let tocY = PAGE_BODY_TOP;
   const drawTocHeading = (pg) => {
-    const title = 'TABLE OF CONTENTS';
+    const title = toWinAnsi(report.tocTitle || 'TABLE OF CONTENTS');
     const w = timesBold.widthOfTextAtSize(title, 16);
     pg.drawText(title, { x: M_LEFT + (CONTENT_W - w) / 2, y: tocY, size: 16, font: timesBold, color: ink });
     tocY -= 28;
   };
   drawTocHeading(curTocPage);
 
-  realTocRows.forEach((entry) => {
+  const tocPdfRows = Array.isArray(report.customTocRows) ? report.customTocRows : realTocRows;
+  tocPdfRows.forEach((entry) => {
     if (tocY < PAGE_BODY_BOTTOM + 14) {
       if (tocPage2Needed && pages[tocStartIdx + 1] && curTocPage === pages[tocStartIdx]) {
         curTocPage = pages[tocStartIdx + 1];

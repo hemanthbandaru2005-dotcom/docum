@@ -309,6 +309,21 @@ export function extractChaptersFromSheetBodies(sheetBodyEls, baseReport) {
       const inlineFontSize = parseFloat(node.style?.fontSize || '12') || 12;
       const inlineLineHeight = parseFloat(node.style?.lineHeight || '1.5') || 1.5;
       const inlineAlign = node.style?.textAlign || 'justify';
+      const inlineFontFamily = node.style?.fontFamily || '';
+      const inlineFontWeight = node.style?.fontWeight || '';
+      const inlineFontStyle = node.style?.fontStyle || '';
+      const inlineColor = node.style?.color || '';
+      const inlineBg = node.style?.backgroundColor || '';
+      const inlineBorder = node.style?.border || '';
+      const inlineBorderBottom = node.style?.borderBottom || '';
+      const inlineBorderLeft = node.style?.borderLeft || '';
+      const inlinePadding = node.style?.padding || '';
+      const inlinePaddingLeft = node.style?.paddingLeft || '';
+      const hasInlineFormatting = Boolean(
+        trimmed &&
+          node.querySelector?.('b, strong, i, em, u, s, strike, sub, sup, font, span, a, mark, br')
+      );
+      const safeHtml = hasInlineFormatting ? node.innerHTML : '';
       const wantsPull = node.getAttribute?.('data-pull') === 'true';
       const nodeAutoBreak = pendingAutoBreak || node.getAttribute?.('data-auto-break') === 'true';
       const isContinuation = node.getAttribute?.('data-continuation') === 'true';
@@ -319,6 +334,17 @@ export function extractChaptersFromSheetBodies(sheetBodyEls, baseReport) {
         fontSize: inlineFontSize,
         lineSpacing: inlineLineHeight,
         align: inlineAlign,
+        ...(inlineFontFamily ? { fontFamily: inlineFontFamily } : {}),
+        ...(inlineFontWeight ? { fontWeight: inlineFontWeight } : {}),
+        ...(inlineFontStyle ? { fontStyle: inlineFontStyle } : {}),
+        ...(inlineColor ? { color: inlineColor } : {}),
+        ...(inlineBg ? { backgroundColor: inlineBg } : {}),
+        ...(inlineBorder ? { border: inlineBorder } : {}),
+        ...(inlineBorderBottom ? { borderBottom: inlineBorderBottom } : {}),
+        ...(inlineBorderLeft ? { borderLeft: inlineBorderLeft } : {}),
+        ...(inlinePadding ? { padding: inlinePadding } : {}),
+        ...(inlinePaddingLeft ? { paddingLeft: inlinePaddingLeft } : {}),
+        ...(safeHtml ? { html: safeHtml } : {}),
         ...(isContinuation ? { isContinuation: true } : {}),
         ...(pendingBreak
           ? { pageFlow: 'next' }

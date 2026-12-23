@@ -76,15 +76,19 @@ export function paginateReportIntoA4Sheets(report) {
     });
   });
 
+  const tocTitle = report.tocTitle || 'TABLE OF CONTENTS';
+  const lofTitle = report.lofTitle || 'LIST OF FIGURES';
   const tocStartIdx = sheets.length;
   sheets.push({
     id: 'sheet-toc-1',
     kind: 'toc',
     tocRows: [],
     pageNumber: sheets.length + 1,
-    title: 'TABLE OF CONTENTS',
+    title: tocTitle,
   });
-  const totalTocItems = (report.chapters || []).reduce((n, c) => n + 1 + (c.sections?.length || 0), 0);
+  const totalTocItems = Array.isArray(report.customTocRows)
+    ? report.customTocRows.length
+    : (report.chapters || []).reduce((n, c) => n + 1 + (c.sections?.length || 0), 0);
   const hasToc2 = totalTocItems > 24;
   if (hasToc2) {
     sheets.push({
@@ -92,7 +96,7 @@ export function paginateReportIntoA4Sheets(report) {
       kind: 'toc-cont',
       tocRows: [],
       pageNumber: sheets.length + 1,
-      title: 'TABLE OF CONTENTS (CONT.)',
+      title: `${tocTitle} (CONT.)`,
     });
   }
 
@@ -102,7 +106,7 @@ export function paginateReportIntoA4Sheets(report) {
     kind: 'lof',
     lofRows: [],
     pageNumber: sheets.length + 1,
-    title: 'LIST OF FIGURES',
+    title: lofTitle,
   });
 
   const realTocRows = [];
@@ -449,14 +453,20 @@ export function paginateReportIntoA4Sheets(report) {
     }
   }
 
+  const finalTocRows = Array.isArray(report.customTocRows)
+    ? report.customTocRows
+    : realTocRows;
+
   if (hasToc2) {
-    sheets[tocStartIdx].tocRows = realTocRows.slice(0, 26);
-    sheets[tocStartIdx + 1].tocRows = realTocRows.slice(26);
+    sheets[tocStartIdx].tocRows = finalTocRows.slice(0, 26);
+    sheets[tocStartIdx + 1].tocRows = finalTocRows.slice(26);
   } else {
-    sheets[tocStartIdx].tocRows = realTocRows;
+    sheets[tocStartIdx].tocRows = finalTocRows;
   }
 
-  sheets[lofIdx].lofRows = realLofRows.length
+  sheets[lofIdx].lofRows = Array.isArray(report.customLofRows)
+    ? report.customLofRows
+    : realLofRows.length
     ? realLofRows
     : (report.listOfFigures || []).map((f) => [f.slNo, f.content, String(f.pageNo)]);
 
